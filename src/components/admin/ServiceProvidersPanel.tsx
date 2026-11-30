@@ -7,13 +7,32 @@ import {
   createHomeServiceProvider,
   readHomeServiceProviders,
   resizeHomeServiceProviderImage,
+  updateHouseHelpProviderProfile,
 } from "@/lib/home-service-providers";
-import type { DemoHomeServiceProvider } from "@/lib/home-services";
+import {
+  houseHelpVerificationKeys,
+  type DemoHomeServiceProvider,
+  type HouseHelpReport,
+  type HouseHelpVerificationKey,
+} from "@/lib/home-services";
 import { homeServiceCategories, type HomeServiceId } from "@/lib/home-service-categories";
 import { dataSource } from "@/lib/data-source";
 import { formatUGX } from "@/lib/rent";
 
-export function ServiceProvidersPanel() {
+const verificationLabels: Record<HouseHelpVerificationKey, string> = {
+  idChecked: "ID checked",
+  phoneVerified: "Phone verified",
+  referencesChecked: "References checked",
+  backgroundCheck: "Background check",
+};
+
+export function ServiceProvidersPanel({
+  reports = [],
+  onReviewReport,
+}: {
+  reports?: HouseHelpReport[];
+  onReviewReport?: (reportId: string) => void;
+}) {
   const [providers, setProviders] = useState<DemoHomeServiceProvider[]>(
     () => dataSource.demoHomeServiceProviders,
   );
@@ -83,6 +102,32 @@ export function ServiceProvidersPanel() {
     }
   };
 
+  function reviewProviderVerification(
+    provider: DemoHomeServiceProvider,
+    key: HouseHelpVerificationKey,
+  ) {
+    const profile = provider.houseHelpProfile;
+    if (!profile || !profile.verificationRequests.includes(key)) return;
+    try {
+      updateHouseHelpProviderProfile(provider.id, {
+        ...profile,
+        verification: {
+          ...profile.verification,
+          [key]: {
+            reviewedAt: new Date().toISOString(),
+            reviewedBy: "Propatiz admin demo",
+          },
+        },
+      });
+      setProviders(readHomeServiceProviders());
+      toast.success(`${verificationLabels[key]} recorded after admin review.`);
+    } catch (error) {
+      toast.error("Verification review could not be saved.", {
+        description: error instanceof Error ? error.message : "Retry the review.",
+      });
+    }
+  }
+
   return (
     <div className="space-y-6">
       <header>
@@ -90,7 +135,8 @@ export function ServiceProvidersPanel() {
         <h1 className="mt-1 text-2xl font-bold text-primary-deep sm:text-3xl">Service providers</h1>
         <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
           Add local providers and indicative prices. New listings appear in the tenant and landlord
-          service directories.
+          service directories. House-help profiles join through the provider portal and are reviewed
+          below.
         </p>
       </header>
 
@@ -109,11 +155,13 @@ export function ServiceProvidersPanel() {
               if (service) setServiceId(service.id);
             }}
           >
-            {homeServiceCategories.map((service) => (
-              <option key={service.id} value={service.id}>
-                {service.label}
-              </option>
-            ))}
+            {homeServiceCategories
+              .filter((service) => service.id !== "house-help")
+              .map((service) => (
+                <option key={service.id} value={service.id}>
+                  {service.label}
+                </option>
+              ))}
           </select>
         </div>
         <div className="grid gap-1.5">
@@ -224,6 +272,130 @@ export function ServiceProvidersPanel() {
         </div>
       </form>
 
+      <section className="surface space-y-3 p-4 sm:p-5" aria-labelledby="house-help-review-title">
+        <div>
+          <h2 id="house-help-review-title" className="font-bold text-primary-deep">
+            House-help verification review queue
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Verify evidence outside the app before marking a check complete. National ID numbers are
+            not stored in these profiles.
+          </p>
+        </div>
+        {providers.filter(
+          (provider) =>
+            provider.serviceId === "house-help" &&
+            provider.houseHelpProfile?.directoryConsent === true,
+        ).length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No house-help profiles have been submitted.
+          </p>
+        ) : (
+          <ul className="space-y-3">
+            {providers
+              .filter(
+                (provider) =>
+                  provider.serviceId === "house-help" &&
+                  provider.houseHelpProfile?.directoryConsent === true,
+              )
+              .map((provider) => {
+                const profile = provider.houseHelpProfile;
+                if (!profile) return null;
+                return (
+                  <li key={provider.id} className="space-y-3 rounded-lg border p-3">
+                    <div className="flex items-center gap-3">
+                      {provider.imageDataUrl && (
+                        <img
+                          src={provider.imageDataUrl}
+                          alt=""
+                          className="size-12 rounded-lg object-cover"
+                        />
+                      )}
+                      <div>
+                        <p className="font-semibold">
+                          {provider.name} · {provider.area}
+                        </p>
+                        <p className="text-sm text-muted-foreground">
+                          {profile.phone} · consented to directory display
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {houseHelpVerificationKeys
+                        .filter((key) => profile.verificationRequests.includes(key))
+                        .map((key) => {
+                          const reviewed = profile.verification[key];
+                          return (
+                            <div
+                              key={key}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/50 p-2 text-sm"
+                            >
+                              <span>{verificationLabels[key]}</span>
+                              {reviewed ? (
+                                <span className="text-xs text-success-ink">
+                                  Reviewed{" "}
+                                  {new Date(reviewed.reviewedAt).toLocaleDateString("en-UG")}
+                                </span>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  className="min-h-11"
+                                  onClick={() => reviewProviderVerification(provider, key)}
+                                >
+                                  Mark checked
+                                </Button>
+                              )}
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </li>
+                );
+              })}
+          </ul>
+        )}
+      </section>
+
+      <section className="surface space-y-3 p-4 sm:p-5" aria-labelledby="house-help-reports-title">
+        <h2 id="house-help-reports-title" className="font-bold text-primary-deep">
+          House-help reports
+        </h2>
+        {reports.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No reports are awaiting admin review.</p>
+        ) : (
+          <ul className="space-y-2">
+            {reports.map((report) => (
+              <li
+                key={report.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"
+              >
+                <div>
+                  <p className="font-semibold">
+                    {report.providerName} · {report.tenant}
+                  </p>
+                  <p className="text-sm">{report.reason}</p>
+                  <time className="text-xs text-muted-foreground">
+                    {new Date(report.createdAt).toLocaleString("en-UG")}
+                  </time>
+                </div>
+                {report.status === "pending" && onReviewReport ? (
+                  <Button
+                    type="button"
+                    className="min-h-11"
+                    onClick={() => onReviewReport(report.id)}
+                  >
+                    Mark reviewed
+                  </Button>
+                ) : (
+                  <span className="text-sm text-muted-foreground">{report.status}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
       <section className="surface overflow-hidden">
         <div className="border-b border-border px-4 py-4 sm:px-5">
           <h2 className="font-bold text-primary-deep">Current directory</h2>
@@ -232,37 +404,43 @@ export function ServiceProvidersPanel() {
           </p>
         </div>
         <ul className="divide-y divide-border">
-          {providers.map((provider) => {
-            const category = homeServiceCategories.find(
-              (service) => service.id === provider.serviceId,
-            );
-            return (
-              <li
-                key={provider.id}
-                className="flex flex-col gap-2 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5"
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  {provider.imageDataUrl && (
-                    <img
-                      src={provider.imageDataUrl}
-                      alt=""
-                      className="size-12 shrink-0 rounded-lg border object-cover"
-                    />
-                  )}
-                  <div className="min-w-0">
-                    <p className="font-semibold">{provider.name}</p>
-                    <p className="text-sm text-muted-foreground">
-                      {category?.label} · {provider.area}
-                    </p>
+          {providers
+            .filter(
+              (provider) =>
+                provider.serviceId !== "house-help" ||
+                provider.houseHelpProfile?.directoryConsent === true,
+            )
+            .map((provider) => {
+              const category = homeServiceCategories.find(
+                (service) => service.id === provider.serviceId,
+              );
+              return (
+                <li
+                  key={provider.id}
+                  className="flex flex-col gap-2 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    {provider.imageDataUrl && (
+                      <img
+                        src={provider.imageDataUrl}
+                        alt=""
+                        className="size-12 shrink-0 rounded-lg border object-cover"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <p className="font-semibold">{provider.name}</p>
+                      <p className="text-sm text-muted-foreground">
+                        {category?.label} · {provider.area}
+                      </p>
+                    </div>
                   </div>
-                </div>
-                <p className="figure text-sm font-semibold text-primary-deep">
-                  {formatUGX(provider.minimumPrice)}–{formatUGX(provider.maximumPrice)}{" "}
-                  <span className="font-normal text-muted-foreground">{provider.priceUnit}</span>
-                </p>
-              </li>
-            );
-          })}
+                  <p className="figure text-sm font-semibold text-primary-deep">
+                    {formatUGX(provider.minimumPrice)}–{formatUGX(provider.maximumPrice)}{" "}
+                    <span className="font-normal text-muted-foreground">{provider.priceUnit}</span>
+                  </p>
+                </li>
+              );
+            })}
         </ul>
         <p className="border-t border-border px-4 py-3 text-xs text-muted-foreground sm:px-5">
           Ratings and prices are indicative. Calls and WhatsApp messages remain demo-only.

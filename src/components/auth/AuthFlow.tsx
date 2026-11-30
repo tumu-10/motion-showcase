@@ -33,8 +33,13 @@ import { detectNetwork, networkLabel } from "@/lib/rent";
 import { duration, ease } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 
-type AuthFlowMode = "welcome" | "login" | "landlord-signup" | "join-entry" | "tenant-invite";
+type AuthFlowMode =
+  "welcome" | "login" | "landlord-signup" | "join-entry" | "tenant-invite" | "caretaker-invite";
 type FlowStep = "welcome" | "join-code" | "phone" | "code" | "pin" | "create-pin";
+
+function isInviteMode(mode: AuthFlowMode) {
+  return mode === "tenant-invite" || mode === "caretaker-invite";
+}
 
 export function AuthFlow({
   mode,
@@ -54,7 +59,13 @@ export function AuthFlow({
     mode === "welcome" ? "welcome" : mode === "join-entry" ? "join-code" : "phone",
   );
   const [roleIntent, setRoleIntent] = useState<AuthRole | null>(
-    mode === "landlord-signup" ? "landlord" : mode === "tenant-invite" ? "tenant" : null,
+    mode === "landlord-signup"
+      ? "landlord"
+      : isInviteMode(mode)
+        ? authService.getInvite(inviteCode ?? "")?.role === "caretaker"
+          ? "caretaker"
+          : "tenant"
+        : null,
   );
   const [phoneInput, setPhoneInput] = useState(() =>
     sessionExpired && expiredPhone ? formatAuthPhone(expiredPhone).slice(5) : "",
@@ -62,7 +73,7 @@ export function AuthFlow({
   const [phone, setPhone] = useState(() => (sessionExpired ? (expiredPhone ?? "") : ""));
   const [inviteInput, setInviteInput] = useState(inviteCode ?? "");
   const [invite, setInvite] = useState(() =>
-    mode === "tenant-invite" && inviteCode ? authService.getInvite(inviteCode) : null,
+    isInviteMode(mode) && inviteCode ? authService.getInvite(inviteCode) : null,
   );
   const [code, setCode] = useState("");
   const [pin, setPin] = useState("");
@@ -103,12 +114,18 @@ export function AuthFlow({
     setFlowMode(mode);
     setStep(mode === "welcome" ? "welcome" : mode === "join-entry" ? "join-code" : "phone");
     setRoleIntent(
-      mode === "landlord-signup" ? "landlord" : mode === "tenant-invite" ? "tenant" : null,
+      mode === "landlord-signup"
+        ? "landlord"
+        : isInviteMode(mode)
+          ? authService.getInvite(inviteCode ?? "")?.role === "caretaker"
+            ? "caretaker"
+            : "tenant"
+          : null,
     );
-  }, [mode]);
+  }, [inviteCode, mode]);
 
   useEffect(() => {
-    if (mode === "tenant-invite" && inviteCode) {
+    if (isInviteMode(mode) && inviteCode) {
       setInvite(authService.getInvite(inviteCode));
     }
   }, [inviteCode, mode]);
@@ -131,6 +148,7 @@ export function AuthFlow({
       const current = authService.getSession();
       return current?.landlordStatus === "in_progress" ? "/onboarding/landlord" : "/landlord";
     }
+    if (role === "caretaker") return "/caretaker";
     return "/tenant";
   }
 
@@ -148,7 +166,7 @@ export function AuthFlow({
       return;
     }
     setPhone(normalized);
-    if (authService.hasAccount(normalized) && flowMode !== "tenant-invite") {
+    if (authService.hasAccount(normalized) && !isInviteMode(flowMode)) {
       setStep("pin");
       return;
     }
@@ -160,13 +178,13 @@ export function AuthFlow({
       setNoAccount(true);
       return;
     }
-    if (flowMode === "tenant-invite" && !invite) {
+    if (isInviteMode(flowMode) && !invite) {
       setError(authStrings.join.invalid);
       return;
     }
     if (
       flowMode === "landlord-signup" ||
-      flowMode === "tenant-invite" ||
+      isInviteMode(flowMode) ||
       (flowMode === "login" && roleIntent === "landlord")
     ) {
       await requestSignupCode(normalized, roleIntent ?? "landlord");
@@ -208,7 +226,7 @@ export function AuthFlow({
       const result = await authService.verifyCode(phone, code);
       setCodeActive(false);
       if (isResettingPin) setStep("create-pin");
-      else if (result.returningUser) setStep("pin");
+      else if (result.returningUser && roleIntent !== "caretaker") setStep("pin");
       else setStep("create-pin");
     } catch (reason) {
       showError(reason);
@@ -291,6 +309,7 @@ export function AuthFlow({
     setError("");
     const nextInvite = authService.getInvite(inviteInput);
     if (!nextInvite) {
+      authService.recordInvalidInviteAttempt(inviteInput);
       setError(authStrings.join.invalid);
       return;
     }
@@ -315,7 +334,7 @@ export function AuthFlow({
       (flowMode === "welcome" || flowMode === "login" || flowMode === "landlord-signup")
     ) {
       setStep("welcome");
-    } else if (step === "phone" && flowMode === "tenant-invite") navigate({ to: "/join" });
+    } else if (step === "phone" && isInviteMode(flowMode)) navigate({ to: "/join" });
     else if (step === "join-code") setStep("welcome");
   }
 
@@ -343,7 +362,7 @@ export function AuthFlow({
                 key={step}
                 initial={reduceMotion ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
+                {...(reduceMotion ? {} : { exit: { opacity: 0, y: -4 } })}
                 transition={{ duration: reduceMotion ? 0 : duration.fast, ease: ease.outExpo }}
               >
                 {step !== "welcome" && step !== "join-code" && (
@@ -469,7 +488,7 @@ export function AuthFlow({
                         <p className="mt-1 text-sm text-muted-foreground">{invite.landlordName}</p>
                       </div>
                     )}
-                    {flowMode === "tenant-invite" && !invite && (
+                    {isInviteMode(flowMode) && !invite && (
                       <ErrorNotice message={authStrings.join.invalid} />
                     )}
                     <form className="space-y-4" onSubmit={continueWithPhone}>
@@ -813,5 +832,5 @@ export function AuthErrorState({
 
 function ErrorNotice({ message, tone }: { message: string; tone?: "danger" | "warning" }) {
   if (!message) return null;
-  return <AuthErrorState message={message} tone={tone} />;
+  return <AuthErrorState message={message} {...(tone ? { tone } : {})} />;
 }

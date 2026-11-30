@@ -11,9 +11,43 @@ export const homeServiceCategories = [
   { id: "security", label: "Security guard" },
   { id: "pest-control", label: "Pest control" },
   { id: "movers", label: "Movers" },
+  { id: "house-help", label: "House help (maids)" },
 ] as const;
 
 export type HomeServiceId = (typeof homeServiceCategories)[number]["id"];
+
+export const houseHelpServiceTypes = [
+  "Cleaning",
+  "Laundry",
+  "Cooking",
+  "Childcare",
+  "Full-time",
+  "Part-time",
+] as const;
+export type HouseHelpServiceType = (typeof houseHelpServiceTypes)[number];
+
+export const houseHelpVerificationKeys = [
+  "idChecked",
+  "phoneVerified",
+  "referencesChecked",
+  "backgroundCheck",
+] as const;
+export type HouseHelpVerificationKey = (typeof houseHelpVerificationKeys)[number];
+
+export type HouseHelpProviderProfile = {
+  phone: string;
+  services: HouseHelpServiceType[];
+  languages: string[];
+  yearsExperience: number;
+  weeklyAvailability: number[];
+  availableDates: string[];
+  directoryConsent: boolean;
+  submittedAt: string;
+  verificationRequests: HouseHelpVerificationKey[];
+  verification: Partial<
+    Record<HouseHelpVerificationKey, { reviewedAt: string; reviewedBy: string }>
+  >;
+};
 
 export type DemoHomeServiceProvider = {
   id: string;
@@ -26,6 +60,7 @@ export type DemoHomeServiceProvider = {
   imageDataUrl?: string | undefined;
   rating: number;
   ratingCount: number;
+  houseHelpProfile?: HouseHelpProviderProfile | undefined;
 };
 
 export const demoHomeServiceProviders: DemoHomeServiceProvider[] = [
@@ -297,6 +332,64 @@ export const demoHomeServiceProviders: DemoHomeServiceProvider[] = [
 
 export type HomeServiceRequestStatus = "Requested" | "Confirmed" | "Done";
 
+export type HouseHelpBookingStatus =
+  "Requested" | "Accepted" | "Confirmed" | "Declined" | "Completed";
+
+export type HouseHelpBookingEvent = {
+  status: HouseHelpBookingStatus;
+  actor: "tenant" | "provider" | "landlord" | "caretaker";
+  createdAt: string;
+  note: string;
+};
+
+export type HouseHelpBooking = {
+  id: string;
+  providerId: string;
+  providerName: string;
+  tenant: string;
+  tenantPhone: string;
+  property: string;
+  unitId: string;
+  unit: string;
+  scheduledDate: string;
+  recurringWeekly: boolean;
+  tasks: string;
+  agreedRatePerDay: number;
+  status: HouseHelpBookingStatus;
+  entryApproval: "not-required" | "pending" | "approved" | "denied";
+  timeline: HouseHelpBookingEvent[];
+  createdAt: string;
+};
+
+export type HouseHelpReview = {
+  id: string;
+  bookingId: string;
+  providerId: string;
+  tenant: string;
+  tenantPhone: string;
+  rating: number;
+  comment: string;
+  providerReply: string;
+  createdAt: string;
+};
+
+export type HouseHelpReport = {
+  id: string;
+  bookingId: string;
+  providerId: string;
+  providerName: string;
+  tenant: string;
+  reason: string;
+  createdAt: string;
+  status: "pending" | "reviewed";
+};
+
+export type HouseHelpProviderBlock = {
+  tenantPhone: string;
+  providerId: string;
+  createdAt: string;
+};
+
 export type HomeServiceRequest = {
   id: string;
   property: string;
@@ -322,4 +415,6 @@ export type PropertyHomeServiceSettings = {
   property: string;
   preferredProviderIds: string[];
   monthlyServiceCharge?: MonthlyServiceCharge | undefined;
+  approvedHouseHelpProviderIds?: string[] | undefined;
+  requireHouseHelpEntryApproval?: boolean | undefined;
 };

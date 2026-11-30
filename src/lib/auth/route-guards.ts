@@ -4,6 +4,7 @@ import { isDemoMode } from "@/lib/demo-mode";
 
 function roleHome(role: AuthRole) {
   if (role === "admin") return "/admin";
+  if (role === "caretaker") return "/caretaker";
   if (role === "landlord") {
     const session = authService.getSession();
     return session?.landlordStatus === "in_progress" ? "/onboarding/landlord" : "/landlord";

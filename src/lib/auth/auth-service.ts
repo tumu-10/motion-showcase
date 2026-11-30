@@ -2,7 +2,7 @@ import { detectNetwork, normalizeUgPhone } from "@/lib/rent";
 import { isDemoMode } from "@/lib/demo-mode";
 import type { AuthErrorCode } from "./strings";
 
-export type AuthRole = "tenant" | "landlord" | "admin";
+export type AuthRole = "tenant" | "landlord" | "admin" | "caretaker";
 export type LandlordRole = "owner" | "manager";
 
 export type AuthSession = {
@@ -12,6 +12,8 @@ export type AuthSession = {
   landlordStatus?: "in_progress" | "under_review" | "verified";
   adminStepVerified: boolean;
   lastActivityAt: number;
+  linkedInvite?: InviteSummary | undefined;
+  caretakerId?: string | undefined;
 };
 
 export type InviteSummary = {
@@ -19,6 +21,11 @@ export type InviteSummary = {
   landlordName: string;
   propertyName: string;
   unitName: string;
+  tenancyId?: string | undefined;
+  role?: "tenant" | "caretaker" | undefined;
+  caretakerId?: string | undefined;
+  createdAt?: string | undefined;
+  expiresAt?: string | undefined;
 };
 
 export type LandlordOnboarding = {
@@ -48,6 +55,9 @@ type MockUser = {
   role: AuthRole;
   pin: string;
   landlordStatus?: AuthSession["landlordStatus"];
+  linkedInvite?: InviteSummary | undefined;
+  caretakerId?: string | undefined;
+  disabled?: boolean | undefined;
 };
 
 export type AuthService = {
@@ -61,6 +71,12 @@ export type AuthService = {
   hasAccount(phone: string): boolean;
   prepareSignup(phone: string, role: AuthRole, inviteCode?: string): Promise<void>;
   getInvite(code: string): InviteSummary | null;
+  recordInvalidInviteAttempt(code: string): void;
+  createInvite(invite: Omit<InviteSummary, "code" | "createdAt" | "expiresAt">): string;
+  revokeInvite(code: string): void;
+  unlinkTenant(tenancyId: string): void;
+  revokeCaretakerAccess(caretakerId: string): void;
+  verifyCurrentPin(pin: string): boolean;
   saveOnboarding(patch: Partial<LandlordOnboarding>): LandlordOnboarding;
   getOnboarding(): LandlordOnboarding;
   saveOnboardingFiles(patch: Partial<LandlordOnboardingFiles>): LandlordOnboardingFiles;
@@ -77,6 +93,31 @@ export class AuthServiceError extends Error {
     super(code);
     this.name = "AuthServiceError";
   }
+}
+
+function readInviteAttempts() {
+  if (typeof localStorage === "undefined") return {};
+  const stored = localStorage.getItem(tenantInviteAttemptsKey);
+  if (!stored) return {};
+  const value: unknown = JSON.parse(stored);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("Saved invite attempt limits have an invalid shape.");
+  }
+  const attempts = value as Record<string, unknown>;
+  const result: Record<string, { count: number; lockedUntil: number }> = {};
+  for (const [code, attempt] of Object.entries(attempts)) {
+    const record = attempt as Record<string, unknown> | null;
+    if (
+      typeof record !== "object" ||
+      record === null ||
+      typeof record["count"] !== "number" ||
+      typeof record["lockedUntil"] !== "number"
+    ) {
+      throw new Error("Saved invite attempt limits have an invalid shape.");
+    }
+    result[code] = { count: record["count"], lockedUntil: record["lockedUntil"] };
+  }
+  return result;
 }
 
 const LOCKOUT_MS = 15 * 60 * 1000;
@@ -113,6 +154,11 @@ const demoInvites: Record<string, InviteSummary> = {
     unitName: "Unit 204",
   },
 };
+const tenantInvitesStorageKey = "propatiz-demo-tenant-import-invites";
+const tenantInviteAttemptsKey = "propatiz-demo-tenant-invite-attempts";
+const caretakerRevocationsKey = "propatiz-demo-caretaker-revocations";
+const registeredInvites = new Map<string, InviteSummary>();
+const usedInviteCodes = new Set<string>();
 
 function canonicalPhone(phone: string) {
   const digits = phone.replace(/[\s()-]/g, "");
@@ -175,6 +221,7 @@ function createMockAuthService(): AuthService {
   for (const user of demoUsers) {
     users.set(user.phone, user);
   }
+  for (const invite of readRegisteredInvites()) registeredInvites.set(invite.code, invite);
 
   function getLock(locks: Map<string, number>, phone: string, error: "codeLocked" | "pinLocked") {
     const until = locks.get(phone);
@@ -194,6 +241,8 @@ function createMockAuthService(): AuthService {
       ...(user.role === "landlord" ? { landlordStatus: user.landlordStatus ?? "in_progress" } : {}),
       adminStepVerified: user.role !== "admin",
       lastActivityAt: Date.now(),
+      ...(user.linkedInvite ? { linkedInvite: user.linkedInvite } : {}),
+      ...(user.caretakerId ? { caretakerId: user.caretakerId } : {}),
     };
     return copySession(session)!;
   }
@@ -259,9 +308,19 @@ function createMockAuthService(): AuthService {
         phone,
         role: signup.role,
         pin,
+        disabled: false,
         ...(signup.role === "landlord" ? { landlordStatus: "in_progress" as const } : {}),
+        ...(signup.invite ? { linkedInvite: signup.invite } : {}),
+        ...(signup.role === "caretaker" && signup.invite?.caretakerId
+          ? { caretakerId: signup.invite.caretakerId }
+          : {}),
       };
       users.set(phone, created);
+      if (signup.invite) {
+        usedInviteCodes.add(signup.invite.code);
+        registeredInvites.delete(signup.invite.code);
+        persistRegisteredInvites();
+      }
       pendingSignup.delete(phone);
       verifiedPhone = null;
       onboarding = { ...EMPTY_ONBOARDING };
@@ -272,7 +331,7 @@ function createMockAuthService(): AuthService {
       const phone = canonicalPhone(input);
       getLock(pinLocks, phone, "pinLocked");
       const user = users.get(phone);
-      if (!user || user.pin !== pin) {
+      if (!user || user.disabled || isCaretakerRevoked(user.caretakerId) || user.pin !== pin) {
         const attempts = (pinAttempts.get(phone) ?? 0) + 1;
         pinAttempts.set(phone, attempts);
         if (attempts >= 5) {
@@ -294,6 +353,12 @@ function createMockAuthService(): AuthService {
     },
 
     getSession() {
+      if (
+        session?.role === "caretaker" &&
+        (session.caretakerId === undefined || isCaretakerRevoked(session.caretakerId))
+      ) {
+        session = null;
+      }
       if (
         session &&
         (session.role === "landlord" || session.role === "admin") &&
@@ -321,9 +386,11 @@ function createMockAuthService(): AuthService {
 
     async prepareSignup(input, role, inviteCode) {
       const phone = canonicalPhone(input);
-      if (role === "tenant") {
+      if (role === "tenant" || role === "caretaker") {
         const invite = inviteCode ? this.getInvite(inviteCode) : null;
-        if (!invite) throw new AuthServiceError("inviteRequired");
+        if (!invite || (invite.role !== undefined && invite.role !== role)) {
+          throw new AuthServiceError("inviteRequired");
+        }
         pendingSignup.set(phone, { role, invite });
         return;
       }
@@ -332,7 +399,74 @@ function createMockAuthService(): AuthService {
 
     getInvite(code) {
       if (!isDemoMode) return null;
-      return demoInvites[code.trim().toUpperCase()] ?? null;
+      const normalizedCode = code.trim().toUpperCase();
+      if (usedInviteCodes.has(normalizedCode)) return null;
+      const attempts = readInviteAttempts();
+      if ((attempts[normalizedCode]?.lockedUntil ?? 0) > Date.now()) return null;
+      const invite = registeredInvites.get(normalizedCode) ?? demoInvites[normalizedCode] ?? null;
+      if (invite?.expiresAt && new Date(invite.expiresAt).getTime() <= Date.now()) return null;
+      return invite;
+    },
+
+    recordInvalidInviteAttempt(code) {
+      if (!isDemoMode) return;
+      const normalizedCode = code.trim().toUpperCase();
+      if (!normalizedCode) return;
+      const attempts = readInviteAttempts();
+      const current = attempts[normalizedCode] ?? { count: 0, lockedUntil: 0 };
+      if (current.lockedUntil > Date.now()) return;
+      const count = current.count + 1;
+      attempts[normalizedCode] = {
+        count: count >= 5 ? 0 : count,
+        lockedUntil: count >= 5 ? Date.now() + 60 * 60 * 1000 : 0,
+      };
+      localStorage.setItem(tenantInviteAttemptsKey, JSON.stringify(attempts));
+    },
+
+    createInvite(invite) {
+      if (!isDemoMode)
+        throw new Error("Tenant invites are not available until the app is connected.");
+      const code = createUniqueInviteCode();
+      const saved: InviteSummary = {
+        ...invite,
+        code,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+      };
+      registeredInvites.set(code, saved);
+      persistRegisteredInvites();
+      return code;
+    },
+
+    revokeInvite(code) {
+      const normalizedCode = code.trim().toUpperCase();
+      if (!registeredInvites.delete(normalizedCode)) return;
+      persistRegisteredInvites();
+    },
+
+    unlinkTenant(tenancyId) {
+      for (const user of users.values()) {
+        if (user.linkedInvite?.tenancyId === tenancyId) user.linkedInvite = undefined;
+      }
+      if (session?.linkedInvite?.tenancyId === tenancyId) session.linkedInvite = undefined;
+    },
+
+    revokeCaretakerAccess(caretakerId) {
+      const revoked = readCaretakerRevocations();
+      revoked.add(caretakerId);
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(caretakerRevocationsKey, JSON.stringify([...revoked]));
+      }
+      for (const user of users.values()) {
+        if (user.caretakerId === caretakerId) user.disabled = true;
+      }
+      if (session?.caretakerId === caretakerId) session = null;
+    },
+
+    verifyCurrentPin(pin) {
+      const current = this.getSession();
+      if (!current) return false;
+      return users.get(current.phone)?.pin === pin;
     },
 
     saveOnboarding(patch) {
@@ -392,6 +526,59 @@ function createMockAuthService(): AuthService {
       accountDeletionRequested = true;
     },
   };
+}
+
+function createUniqueInviteCode() {
+  const alphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+  let code = "";
+  do {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    code = Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("");
+  } while (registeredInvites.has(code) || demoInvites[code] || usedInviteCodes.has(code));
+  return code;
+}
+
+function readRegisteredInvites() {
+  if (typeof localStorage === "undefined") return [];
+  const stored = localStorage.getItem(tenantInvitesStorageKey);
+  if (!stored) return [];
+  const value: unknown = JSON.parse(stored);
+  if (
+    !Array.isArray(value) ||
+    !value.every(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof item.code === "string" &&
+        typeof item.landlordName === "string" &&
+        typeof item.propertyName === "string" &&
+        typeof item.unitName === "string",
+    )
+  ) {
+    throw new Error("Saved tenant invites have an invalid shape.");
+  }
+  return value as InviteSummary[];
+}
+
+function persistRegisteredInvites() {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem(tenantInvitesStorageKey, JSON.stringify([...registeredInvites.values()]));
+}
+
+function readCaretakerRevocations() {
+  if (typeof localStorage === "undefined") return new Set<string>();
+  const stored = localStorage.getItem(caretakerRevocationsKey);
+  if (!stored) return new Set<string>();
+  const value: unknown = JSON.parse(stored);
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new Error("Saved caretaker revocations have an invalid shape.");
+  }
+  return new Set(value);
+}
+
+function isCaretakerRevoked(caretakerId?: string) {
+  return caretakerId ? readCaretakerRevocations().has(caretakerId) : false;
 }
 
 export const authService = createMockAuthService();

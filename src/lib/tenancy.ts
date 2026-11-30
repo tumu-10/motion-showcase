@@ -12,6 +12,8 @@ import {
 } from "@/lib/rent-accounting";
 
 export type TenancyStatus = "Pending move-in" | "Active" | "Ending" | "Ended";
+export type TenantInviteStatus =
+  "Imported, not yet invited" | "Invite queued" | "Invited" | "Joined";
 
 export type Tenancy = {
   id: string;
@@ -31,6 +33,69 @@ export type Tenancy = {
   tenantIdType: string;
   tenantIdNumber: string;
   copyGivenToTenantAt: string | null;
+  inviteStatus?: TenantInviteStatus | undefined;
+  importBatchId?: string | undefined;
+  notes?: string | undefined;
+  inviteOptOut?: boolean | undefined;
+  openingBalanceOwed?: number | undefined;
+  accessCode?: string | undefined;
+  accessCodeExpiresAt?: string | undefined;
+  accessCodeLinkedAt?: string | undefined;
+  leaseEndDate?: string | undefined;
+  agreementDataUrl?: string | undefined;
+  agreementFileName?: string | undefined;
+};
+
+export type TerminationLineItem = {
+  id: string;
+  category: "rent" | "utilities" | "damages" | "other";
+  description: string;
+  amount: number;
+  note: string;
+  photoDataUrl: string | null;
+  photoName: string | null;
+};
+
+export type TerminationChecklistItem = {
+  id: string;
+  label: string;
+  checked: boolean;
+  note: string;
+  photoDataUrl: string | null;
+  photoName: string | null;
+};
+
+export type TerminationDispute = {
+  id: string;
+  lineItemId: string;
+  tenant: string;
+  comment: string;
+  createdAt: string;
+};
+
+export type TenantTermination = {
+  id: string;
+  unitId: string;
+  tenancyId: string;
+  reason: "tenant-leaving" | "non-payment" | "breach" | "lease-expired";
+  reasonText: string;
+  noticeDate: string;
+  moveOutDate: string;
+  createdAt: string;
+  createdBy: string;
+  status: "scheduled" | "completed";
+  lineItems: TerminationLineItem[];
+  depositHeld: number;
+  totalCharges: number;
+  refundDue: number;
+  amountOwed: number;
+  moveInChecklist: TerminationChecklistItem[];
+  moveOutChecklist: TerminationChecklistItem[];
+  statementViewedAt: string | null;
+  disputes: TerminationDispute[];
+  statementReference: string;
+  refundReceiptReference: string | null;
+  completionNoticeSentAt: string | null;
 };
 
 export type DepositStatus = "Held" | "Refund pending" | "Partly refunded" | "Refunded" | "Disputed";
@@ -261,7 +326,12 @@ export function recordMoveInPayment({
 
 export function getAdvanceCoverage(unit: Unit, ledger: LedgerEntry[], period: string) {
   const lastPaidPeriod = ledger.reduce((latest, entry) => {
-    if (entry.unitId !== unit.id || entry.tenant !== unit.tenant || entry.status !== "Confirmed")
+    if (
+      entry.entryType === "opening-balance" ||
+      entry.unitId !== unit.id ||
+      entry.tenant !== unit.tenant ||
+      entry.status !== "Confirmed"
+    )
       return latest;
     const end = addRentPeriodMonths(entry.rentPeriod, entry.monthsCovered - 1);
     return rentPeriodDifference(period, end) > rentPeriodDifference(period, latest) ? end : latest;

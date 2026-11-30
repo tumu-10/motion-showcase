@@ -11,6 +11,8 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AdminRouteImport } from './routes/admin'
+import { Route as CaretakerRouteImport } from './routes/caretaker'
+import { Route as HouseHelpProviderRouteImport } from './routes/house-help-provider'
 import { Route as JoinRouteImport } from './routes/join'
 import { Route as LandlordRouteImport } from './routes/landlord'
 import { Route as LoginRouteImport } from './routes/login'
@@ -34,6 +36,16 @@ const IndexRoute = IndexRouteImport.update({
 const AdminRoute = AdminRouteImport.update({
   id: '/admin',
   path: '/admin',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CaretakerRoute = CaretakerRouteImport.update({
+  id: '/caretaker',
+  path: '/caretaker',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const HouseHelpProviderRoute = HouseHelpProviderRouteImport.update({
+  id: '/house-help-provider',
+  path: '/house-help-provider',
   getParentRoute: () => rootRouteImport,
 } as any)
 const JoinRoute = JoinRouteImport.update({
@@ -110,6 +122,8 @@ const OnboardingLandlordRoute = OnboardingLandlordRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/admin': typeof AdminRouteWithChildren
+  '/caretaker': typeof CaretakerRoute
+  '/house-help-provider': typeof HouseHelpProviderRoute
   '/join': typeof JoinRouteWithChildren
   '/landlord': typeof LandlordRoute
   '/login': typeof LoginRoute
@@ -127,6 +141,8 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/caretaker': typeof CaretakerRoute
+  '/house-help-provider': typeof HouseHelpProviderRoute
   '/landlord': typeof LandlordRoute
   '/login': typeof LoginRoute
   '/pilot': typeof PilotRoute
@@ -145,6 +161,8 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/admin': typeof AdminRouteWithChildren
+  '/caretaker': typeof CaretakerRoute
+  '/house-help-provider': typeof HouseHelpProviderRoute
   '/join': typeof JoinRouteWithChildren
   '/landlord': typeof LandlordRoute
   '/login': typeof LoginRoute
@@ -165,6 +183,8 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/admin'
+    | '/caretaker'
+    | '/house-help-provider'
     | '/join'
     | '/landlord'
     | '/login'
@@ -182,6 +202,8 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/caretaker'
+    | '/house-help-provider'
     | '/landlord'
     | '/login'
     | '/pilot'
@@ -199,6 +221,8 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/admin'
+    | '/caretaker'
+    | '/house-help-provider'
     | '/join'
     | '/landlord'
     | '/login'
@@ -218,6 +242,8 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AdminRoute: typeof AdminRouteWithChildren
+  CaretakerRoute: typeof CaretakerRoute
+  HouseHelpProviderRoute: typeof HouseHelpProviderRoute
   JoinRoute: typeof JoinRouteWithChildren
   LandlordRoute: typeof LandlordRoute
   LoginRoute: typeof LoginRoute
@@ -244,6 +270,20 @@ declare module '@tanstack/react-router' {
       path: '/admin'
       fullPath: '/admin'
       preLoaderRoute: typeof AdminRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/caretaker': {
+      id: '/caretaker'
+      path: '/caretaker'
+      fullPath: '/caretaker'
+      preLoaderRoute: typeof CaretakerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/house-help-provider': {
+      id: '/house-help-provider'
+      path: '/house-help-provider'
+      fullPath: '/house-help-provider'
+      preLoaderRoute: typeof HouseHelpProviderRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/join': {
@@ -374,6 +414,8 @@ const JoinRouteWithChildren = JoinRoute._addFileChildren(JoinRouteChildren)
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AdminRoute: AdminRouteWithChildren,
+  CaretakerRoute: CaretakerRoute,
+  HouseHelpProviderRoute: HouseHelpProviderRoute,
   JoinRoute: JoinRouteWithChildren,
   LandlordRoute: LandlordRoute,
   LoginRoute: LoginRoute,

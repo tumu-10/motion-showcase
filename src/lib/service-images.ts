@@ -26,6 +26,7 @@ export const serviceImageById: Record<HomeServiceId, string> = {
   security: securityImage,
   "pest-control": pestControlImage,
   movers: moversImage,
+  "house-help": cleaningImage,
 };
 
 export const quickActionImages = {

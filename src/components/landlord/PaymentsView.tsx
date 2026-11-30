@@ -103,6 +103,7 @@ export function PaymentsView({
   const filteredLedger = useMemo(
     () =>
       ledger.filter((entry) => {
+        if (entry.entryType === "opening-balance") return false;
         const unit = units.find((item) => item.id === entry.unitId);
         return (
           (!fromDate || entry.receivedAt >= fromDate) &&

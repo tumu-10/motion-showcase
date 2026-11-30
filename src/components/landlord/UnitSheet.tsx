@@ -1,19 +1,9 @@
-import { Bell, Banknote, Check, DoorOpen, FileText, History, Phone, UserRound } from "lucide-react";
+import { Bell, Banknote, Check, FileText, History, Phone, UserRound } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Pill, RentStatusPill } from "@/components/shared/StatusPill";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import {
   Sheet,
   SheetContent,
@@ -45,7 +35,7 @@ export function UnitSheet({
   onRecordMoveInPayment,
   amountForMonths,
   onAddTenant,
-  onMoveOut,
+  onOpenProfile,
   onEvictionNotice,
 }: {
   unit: Unit | null;
@@ -64,7 +54,7 @@ export function UnitSheet({
   onRecordMoveInPayment: (amount: number) => void;
   amountForMonths: (monthsCovered: number) => number;
   onAddTenant: () => void;
-  onMoveOut: () => void;
+  onOpenProfile: () => void;
   onEvictionNotice: () => void;
 }) {
   const [monthsCovered, setMonthsCovered] = useState("1");
@@ -76,7 +66,6 @@ export function UnitSheet({
   const [receiptPhotoReading, setReceiptPhotoReading] = useState(false);
   const [paymentError, setPaymentError] = useState("");
   const [moveInPaymentAmount, setMoveInPaymentAmount] = useState("");
-  const [confirmMoveOut, setConfirmMoveOut] = useState(false);
   const st = unit ? getUnitListStatus(unit) : "vacant";
   const pendingTenancy = tenancy?.status === "Pending move-in" ? tenancy : null;
   const moveInBalance = moveInRequest
@@ -118,6 +107,19 @@ export function UnitSheet({
                 ) : (
                   <RentStatusPill status={st} />
                 )}
+                {tenancy?.importBatchId && tenancy.inviteStatus && (
+                  <Pill
+                    className="mt-2"
+                    tone={
+                      tenancy.inviteStatus === "Joined" || tenancy.inviteStatus === "Invited"
+                        ? "success"
+                        : tenancy.inviteStatus === "Invite queued"
+                          ? "warning"
+                          : "info"
+                    }
+                    label={tenancy.inviteStatus}
+                  />
+                )}
               </div>
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-6">
@@ -139,6 +141,14 @@ export function UnitSheet({
                           "Tenant ID",
                           `${pendingTenancy.tenantIdType} · ${pendingTenancy.tenantIdNumber}`,
                         ],
+                      ]
+                    : []),
+                  ...(tenancy?.importBatchId
+                    ? [
+                        ["Move-in date", tenancy.startDate],
+                        ["National ID", tenancy.tenantIdNumber || "Not provided"],
+                        ["Opening balance owed", formatUGX(tenancy.openingBalanceOwed ?? 0)],
+                        ["Notes", tenancy.notes || "—"],
                       ]
                     : []),
                   ["Lease ends", unit.leaseEnds],
@@ -384,12 +394,8 @@ export function UnitSheet({
                   <Button variant="outline" className="w-full" onClick={onEvictionNotice}>
                     <FileText /> Prepare eviction notice
                   </Button>
-                  <Button
-                    variant="ghost"
-                    className="w-full text-destructive-ink hover:bg-destructive-soft"
-                    onClick={() => setConfirmMoveOut(true)}
-                  >
-                    <DoorOpen /> Remove tenant and mark vacant
+                  <Button variant="outline" className="w-full" onClick={onOpenProfile}>
+                    <UserRound /> Tenant profile and records
                   </Button>
                 </div>
               ) : (
@@ -432,29 +438,6 @@ export function UnitSheet({
           </>
         )}
       </SheetContent>
-      <AlertDialog open={confirmMoveOut} onOpenChange={setConfirmMoveOut}>
-        <AlertDialogContent className="rounded-xl bg-card">
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove tenant and end this tenancy?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {unit?.tenant} will be disconnected from Unit {unit?.unit}, and the unit will be
-              marked vacant. Payment records will remain in the landlord ledger and tenant history.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel className="h-11 rounded-full">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="h-11 rounded-full bg-destructive text-destructive-foreground hover:bg-destructive-ink"
-              onClick={() => {
-                onMoveOut();
-                setConfirmMoveOut(false);
-              }}
-            >
-              End tenancy
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Sheet>
   );
 }

@@ -23,6 +23,7 @@ import listingHomes from "@/assets/listing-2.jpg";
 import { CountUp } from "@/components/shared/CountUp";
 import { CreateLandlordDialog } from "@/components/admin/CreateLandlordDialog";
 import { ServiceProvidersPanel } from "@/components/admin/ServiceProvidersPanel";
+import { RentScoreDisputesPanel } from "@/components/admin/RentScoreDisputesPanel";
 import { Reveal } from "@/components/motion/Reveal";
 import { DashShell, PageHeading, type NavItem } from "@/components/shared/DashShell";
 import { SpotlightCard } from "@/components/shared/SpotlightCard";
@@ -67,6 +68,7 @@ import {
 import { useRentDemoData } from "@/lib/useRentDemoData";
 import { runReminderJob } from "@/lib/notifications";
 import { ease } from "@/lib/motion";
+import { buildRentScoreSnapshotFromRecords } from "@/lib/rent-score";
 import { dataSource } from "@/lib/data-source";
 import type {
   Landlord,
@@ -111,7 +113,14 @@ export const Route = createFileRoute("/admin/")({
   component: AdminPage,
 });
 
-type View = "overview" | "operations" | "payments" | "landlords" | "service-providers" | "settings";
+type View =
+  | "overview"
+  | "operations"
+  | "payments"
+  | "landlords"
+  | "rent-score-disputes"
+  | "service-providers"
+  | "settings";
 
 const verificationTone: Record<Landlord["verification"], Tone> = {
   Verified: "success",
@@ -148,12 +157,22 @@ function AdminDashboard() {
   const [createOpen, setCreateOpen] = useState(false);
 
   const pending = landlords.filter((l) => l.verification === "Pending review").length;
+  const pendingRentScoreDisputes = rentData.rentScoreDisputes.filter(
+    (dispute) => dispute.status === "pending",
+  ).length;
   const rentSummary = summarizeRentPeriod(rentData.units, rentData.ledger, currentRentPeriod());
   const nav: NavItem<View>[] = [
     { id: "overview", label: "Overview", icon: LayoutGrid },
     { id: "operations", label: "Payment operations", icon: ClipboardCheck },
     { id: "payments", label: "Match payments", icon: Link2, badge: txns.length },
     { id: "landlords", label: "Landlords", icon: Building2, badge: pending },
+    {
+      id: "rent-score-disputes",
+      label: "Rent Score review",
+      icon: ShieldCheck,
+      badge: pendingRentScoreDisputes,
+      mobileMore: true,
+    },
     { id: "service-providers", label: "Service providers", icon: Wrench },
     { id: "settings", label: "Settings", icon: Settings, mobileMore: true },
   ];
@@ -278,7 +297,78 @@ function AdminDashboard() {
           onRecordPayment={recordSubscriptionPayment}
         />
       )}
-      {view === "service-providers" && <ServiceProvidersPanel />}
+      {view === "rent-score-disputes" && (
+        <RentScoreDisputesPanel
+          disputes={rentData.rentScoreDisputes}
+          onResolve={(id, outcome) => {
+            const dispute = rentData.rentScoreDisputes.find((item) => item.id === id);
+            if (!dispute || dispute.status !== "pending") {
+              toast.error("This Rent Score dispute has already been resolved.");
+              return;
+            }
+            const resolvedAt = new Date().toISOString();
+            const resolvedBy = authService.getSession()?.userId ?? "platform-admin";
+            setRentData((current) => {
+              const nextDisputes = current.rentScoreDisputes.map((item) =>
+                item.id === id ? { ...item, status: outcome, resolvedAt, resolvedBy } : item,
+              );
+              return {
+                ...current,
+                rentScoreDisputes: nextDisputes,
+                rentScoreApplications: current.rentScoreApplications.map((application) => {
+                  if (application.tenancyId !== dispute.tenancyId || !application.scoreSnapshot) {
+                    return application;
+                  }
+                  const scoreSnapshot = buildRentScoreSnapshotFromRecords({
+                    tenancyId: application.tenancyId,
+                    unitId: application.unitId,
+                    tenantName: application.tenantName,
+                    ledger: current.ledger,
+                    units: current.units,
+                    tenancies: current.tenancies,
+                    disputes: nextDisputes,
+                    terminations: current.terminations,
+                    asOfDate: localDateIso(),
+                  });
+                  return scoreSnapshot ? { ...application, scoreSnapshot } : application;
+                }),
+                auditLog: [
+                  {
+                    id: `audit-rent-score-review-${id}`,
+                    unitId: dispute.unitId,
+                    actor: resolvedBy,
+                    createdAt: resolvedAt,
+                    action: `Rent Score dispute ${outcome}`,
+                    changes: `${dispute.tenantName} · ${dispute.recordLabel}: ${dispute.reason}`,
+                  },
+                  ...current.auditLog,
+                ],
+              };
+            });
+            toast.success(
+              outcome === "upheld"
+                ? "Dispute upheld; the record remains excluded."
+                : "Dispute rejected; the record is included in scoring.",
+            );
+          }}
+        />
+      )}
+      {view === "service-providers" && (
+        <ServiceProvidersPanel
+          reports={rentData.houseHelpReports}
+          onReviewReport={(reportId) => {
+            setRentData((current) => ({
+              ...current,
+              houseHelpReports: current.houseHelpReports.map((report) =>
+                report.id === reportId && report.status === "pending"
+                  ? { ...report, status: "reviewed" }
+                  : report,
+              ),
+            }));
+            toast.success("House-help report marked reviewed.");
+          }}
+        />
+      )}
       {view === "settings" && (
         <AdminSettingsPanel
           settings={adminSettings}

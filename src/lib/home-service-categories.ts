@@ -11,6 +11,7 @@ export const homeServiceCategories = [
   { id: "security", label: "Security guard" },
   { id: "pest-control", label: "Pest control" },
   { id: "movers", label: "Movers" },
+  { id: "house-help", label: "House help (maids)" },
 ] as const;
 
 export type HomeServiceId = (typeof homeServiceCategories)[number]["id"];

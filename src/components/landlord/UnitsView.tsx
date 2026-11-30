@@ -1,4 +1,4 @@
-import { FileBarChart2, Search, UserPlus } from "lucide-react";
+import { FileBarChart2, FileSpreadsheet, Search, UserPlus } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useMemo, useState } from "react";
 import { PageHeading } from "@/components/shared/DashShell";
@@ -32,11 +32,13 @@ export function UnitsView({
   units,
   onOpenUnit,
   onAddTenant,
+  onImportTenants,
   onOpenReports,
 }: {
   units: Unit[];
   onOpenUnit: (u: Unit) => void;
   onAddTenant: () => void;
+  onImportTenants: () => void;
   onOpenReports: () => void;
 }) {
   const properties = dataSource.properties;
@@ -69,6 +71,9 @@ export function UnitsView({
       >
         <Button variant="outline" onClick={onOpenReports}>
           <FileBarChart2 /> Generate report
+        </Button>
+        <Button variant="outline" onClick={onImportTenants}>
+          <FileSpreadsheet /> Import tenants
         </Button>
         <Button onClick={onAddTenant}>
           <UserPlus /> Add tenant

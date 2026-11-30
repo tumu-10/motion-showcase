@@ -38,7 +38,7 @@ function LoginPage() {
     <AuthFlow
       mode={mode === "landlord" ? "landlord-signup" : (mode ?? "welcome")}
       sessionExpired={expired}
-      expiredPhone={statePhone ?? undefined}
+      {...(statePhone ? { expiredPhone: statePhone } : {})}
     />
   );
 }

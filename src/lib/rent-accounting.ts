@@ -50,7 +50,12 @@ export function formatRentPeriodRange(start: string, monthsCovered: number) {
 
 export function getUnitPeriodCredit(unit: Unit, ledger: LedgerEntry[], period: string) {
   const total = ledger.reduce((sum, entry) => {
-    if (entry.unitId !== unit.id || entry.tenant !== unit.tenant || entry.status !== "Confirmed")
+    if (
+      entry.entryType === "opening-balance" ||
+      entry.unitId !== unit.id ||
+      entry.tenant !== unit.tenant ||
+      entry.status !== "Confirmed"
+    )
       return sum;
     const offset = rentPeriodDifference(entry.rentPeriod, period);
     if (offset < 0 || offset >= entry.monthsCovered) return sum;
@@ -63,7 +68,12 @@ export function getUnitPeriodCredit(unit: Unit, ledger: LedgerEntry[], period: s
 
 export function getUnitAdvanceMonths(unit: Unit, ledger: LedgerEntry[], period: string) {
   const coveredThrough = ledger.reduce((latest, entry) => {
-    if (entry.unitId !== unit.id || entry.tenant !== unit.tenant || entry.status !== "Confirmed")
+    if (
+      entry.entryType === "opening-balance" ||
+      entry.unitId !== unit.id ||
+      entry.tenant !== unit.tenant ||
+      entry.status !== "Confirmed"
+    )
       return latest;
     const end = addRentPeriodMonths(entry.rentPeriod, entry.monthsCovered - 1);
     return rentPeriodDifference(period, end) > rentPeriodDifference(period, latest) ? end : latest;
@@ -73,7 +83,12 @@ export function getUnitAdvanceMonths(unit: Unit, ledger: LedgerEntry[], period: 
 
 export function getNextUncoveredRentPeriod(unit: Unit, ledger: LedgerEntry[], period: string) {
   const lastCoveredPeriod = ledger.reduce((latest, entry) => {
-    if (entry.unitId !== unit.id || entry.tenant !== unit.tenant || entry.status !== "Confirmed")
+    if (
+      entry.entryType === "opening-balance" ||
+      entry.unitId !== unit.id ||
+      entry.tenant !== unit.tenant ||
+      entry.status !== "Confirmed"
+    )
       return latest;
     const end = addRentPeriodMonths(entry.rentPeriod, entry.monthsCovered - 1);
     return rentPeriodDifference(period, end) > rentPeriodDifference(period, latest) ? end : latest;
@@ -138,6 +153,7 @@ export function isUnitPrepaidForPeriod(unit: Unit, ledger: LedgerEntry[], period
     (entry) =>
       entry.unitId === unit.id &&
       entry.tenant === unit.tenant &&
+      entry.entryType !== "opening-balance" &&
       entry.status === "Confirmed" &&
       entry.receivedAt.slice(0, 7) < period &&
       rentPeriodDifference(entry.rentPeriod, period) >= 0 &&
@@ -172,10 +188,20 @@ export function summarizeRentPeriod(
     0,
   );
   const collectedThisMonth = ledger
-    .filter((entry) => entry.status === "Confirmed" && entry.receivedAt.slice(0, 7) === period)
+    .filter(
+      (entry) =>
+        entry.entryType !== "opening-balance" &&
+        entry.status === "Confirmed" &&
+        entry.receivedAt.slice(0, 7) === period,
+    )
     .reduce((sum, entry) => sum + entry.amount, 0);
   const futureAdvanceReceived = ledger.reduce((sum, entry) => {
-    if (entry.status !== "Confirmed" || entry.receivedAt.slice(0, 7) !== period) return sum;
+    if (
+      entry.entryType === "opening-balance" ||
+      entry.status !== "Confirmed" ||
+      entry.receivedAt.slice(0, 7) !== period
+    )
+      return sum;
     let futureAmount = 0;
     for (let month = 0; month < entry.monthsCovered; month += 1) {
       if (rentPeriodDifference(period, addRentPeriodMonths(entry.rentPeriod, month)) > 0)

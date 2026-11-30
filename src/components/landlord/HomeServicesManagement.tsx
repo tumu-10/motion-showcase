@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatUGX } from "@/lib/rent";
 import {
+  type HouseHelpBooking,
   type HomeServiceRequest,
   type HomeServiceRequestStatus,
   type PropertyHomeServiceSettings,
@@ -29,14 +30,18 @@ export function HomeServicesManagement({
   properties,
   requests,
   settings,
+  houseHelpBookings,
   onSaveSettings,
   onRequestStatusChange,
+  onHouseHelpEntryDecision,
 }: {
   properties: string[];
   requests: HomeServiceRequest[];
+  houseHelpBookings: HouseHelpBooking[];
   settings: PropertyHomeServiceSettings[];
   onSaveSettings: (property: string, updates: Partial<PropertyHomeServiceSettings>) => void;
   onRequestStatusChange: (id: string, status: HomeServiceRequestStatus) => void;
+  onHouseHelpEntryDecision: (id: string, decision: "approved" | "denied") => void;
 }) {
   const [property, setProperty] = useState(properties[0] ?? "");
   const [serviceFilter, setServiceFilter] = useState("all");
@@ -67,6 +72,14 @@ export function HomeServicesManagement({
   }, [property, charge?.amount, charge?.enabled, charge?.label]);
 
   const preferredIds = currentSettings?.preferredProviderIds ?? [];
+  const houseHelpProviders = providers.filter(
+    (provider) =>
+      provider.serviceId === "house-help" && provider.houseHelpProfile?.directoryConsent === true,
+  );
+  const approvedHouseHelpProviderIds = currentSettings?.approvedHouseHelpProviderIds ?? [];
+  const pendingHouseHelpEntries = houseHelpBookings.filter(
+    (booking) => booking.property === property && booking.entryApproval === "pending",
+  );
   const visibleProviders = providers.filter(
     (provider) => serviceFilter === "all" || provider.serviceId === serviceFilter,
   );
@@ -199,6 +212,107 @@ export function HomeServicesManagement({
             );
           })}
         </ul>
+      </section>
+
+      <section
+        className="surface space-y-4 p-4 sm:p-5"
+        aria-labelledby="house-help-entry-settings-title"
+      >
+        <div>
+          <h2 id="house-help-entry-settings-title" className="font-bold text-primary-deep">
+            Approved house-help vendors and compound entry
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Only consented house-help profiles appear here. Approved vendors are allowed through
+            when the entry rule is enabled.
+          </p>
+        </div>
+        <label className="flex min-h-12 cursor-pointer items-start gap-3 rounded-lg border p-3 text-sm">
+          <input
+            type="checkbox"
+            className="mt-1 size-4 accent-primary"
+            checked={currentSettings?.requireHouseHelpEntryApproval ?? false}
+            onChange={(event) =>
+              onSaveSettings(property, {
+                requireHouseHelpEntryApproval: event.target.checked,
+              })
+            }
+          />
+          <span>Require approval before unapproved house-help providers enter this compound</span>
+        </label>
+        {houseHelpProviders.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No consented house-help providers are listed.
+          </p>
+        ) : (
+          <ul className="space-y-2">
+            {houseHelpProviders.map((provider) => {
+              const approved = approvedHouseHelpProviderIds.includes(provider.id);
+              return (
+                <li key={provider.id}>
+                  <label className="flex min-h-12 cursor-pointer items-center gap-3 rounded-lg border p-3">
+                    <input
+                      type="checkbox"
+                      checked={approved}
+                      onChange={(event) => {
+                        const next = new Set(approvedHouseHelpProviderIds);
+                        if (event.target.checked) next.add(provider.id);
+                        else next.delete(provider.id);
+                        onSaveSettings(property, {
+                          approvedHouseHelpProviderIds: [...next],
+                        });
+                      }}
+                    />
+                    {provider.imageDataUrl && (
+                      <img
+                        src={provider.imageDataUrl}
+                        alt=""
+                        className="size-10 rounded-lg object-cover"
+                      />
+                    )}
+                    <span className="font-semibold">{provider.name}</span>
+                    <span className="ml-auto text-xs text-muted-foreground">
+                      {approved ? "Approved vendor" : "Not approved"}
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {pendingHouseHelpEntries.length > 0 && (
+          <div className="space-y-2 border-t pt-4">
+            <h3 className="font-semibold">Entry approvals waiting</h3>
+            {pendingHouseHelpEntries.map((booking) => (
+              <div
+                key={booking.id}
+                className="flex flex-col gap-3 rounded-lg border p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <p className="text-sm">
+                  {booking.providerName} · {booking.tenant} · Unit {booking.unit} ·{" "}
+                  {booking.scheduledDate}
+                </p>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    className="min-h-11"
+                    onClick={() => onHouseHelpEntryDecision(booking.id, "approved")}
+                  >
+                    Approve entry
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="min-h-11"
+                    onClick={() => onHouseHelpEntryDecision(booking.id, "denied")}
+                  >
+                    Deny entry
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       <section

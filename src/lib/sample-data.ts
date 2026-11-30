@@ -79,6 +79,7 @@ export type Payment = {
     | "Mobile money"
     | "Cash"
     | "Bank transfer"
+    | "Imported"
     | "Visa"
     | "Mastercard";
   date: string;
@@ -145,6 +146,8 @@ export type Complaint = {
   stage: ComplaintStage;
   reported: string;
   reportedAt?: string | undefined;
+  firstResponseAt?: string | undefined;
+  resolvedAt?: string | undefined;
   description: string;
   cost?: number | undefined;
 };
@@ -428,10 +431,12 @@ export type LedgerEntry = {
     | "Mobile money"
     | "Cash"
     | "Bank transfer"
+    | "Imported"
     | "Visa"
     | "Mastercard";
   reference: string;
   status: "Confirmed" | "Pending" | "Failed";
+  entryType?: "payment" | "opening-balance" | undefined;
   rentPeriod: string;
   monthsCovered: number;
   coverageAmounts?: number[] | undefined;
@@ -592,6 +597,7 @@ export const tenantNotifications: TenantNotification[] = [
 
 export type Listing = {
   id: string;
+  landlordId: string;
   title: string;
   area: string;
   bedrooms: number;
@@ -603,6 +609,7 @@ export type Listing = {
 export const listings: Listing[] = [
   {
     id: "h1",
+    landlordId: "ll2",
     title: "Two-bedroom apartment",
     area: "Ntinda",
     bedrooms: 2,
@@ -612,6 +619,7 @@ export const listings: Listing[] = [
   },
   {
     id: "h2",
+    landlordId: "ll3",
     title: "Gated bungalow",
     area: "Kira",
     bedrooms: 2,
@@ -621,6 +629,7 @@ export const listings: Listing[] = [
   },
   {
     id: "h3",
+    landlordId: "ll1",
     title: "Studio with balcony",
     area: "Kololo",
     bedrooms: 1,
@@ -630,6 +639,7 @@ export const listings: Listing[] = [
   },
   {
     id: "h4",
+    landlordId: "ll4",
     title: "Three-bedroom flat",
     area: "Naalya",
     bedrooms: 3,
@@ -670,6 +680,9 @@ export type Landlord = {
   expectedMonthlyRent?: number | undefined;
   joined: string;
   verification: "Verified" | "Pending review" | "Suspended";
+  idVerified?: boolean | undefined;
+  depositReturnsCompleted?: number | undefined;
+  averageComplaintResponseHours?: number | null | undefined;
 };
 
 export const landlords: Landlord[] = [
@@ -684,6 +697,9 @@ export const landlords: Landlord[] = [
     collected: 4_250_000,
     joined: "Feb 2026",
     verification: "Verified",
+    idVerified: true,
+    depositReturnsCompleted: 7,
+    averageComplaintResponseHours: 18,
   },
   {
     id: "ll2",
@@ -696,6 +712,9 @@ export const landlords: Landlord[] = [
     collected: 3_900_000,
     joined: "Apr 2026",
     verification: "Verified",
+    idVerified: true,
+    depositReturnsCompleted: 4,
+    averageComplaintResponseHours: 24,
   },
   {
     id: "ll3",
@@ -708,6 +727,9 @@ export const landlords: Landlord[] = [
     collected: 2_100_000,
     joined: "Oct 2026",
     verification: "Pending review",
+    idVerified: false,
+    depositReturnsCompleted: 1,
+    averageComplaintResponseHours: 36,
   },
   {
     id: "ll4",
@@ -720,6 +742,9 @@ export const landlords: Landlord[] = [
     collected: 5_800_000,
     joined: "Nov 2026",
     verification: "Pending review",
+    idVerified: false,
+    depositReturnsCompleted: 0,
+    averageComplaintResponseHours: null,
   },
   {
     id: "ll5",
@@ -732,6 +757,9 @@ export const landlords: Landlord[] = [
     collected: 1_450_000,
     joined: "Jul 2026",
     verification: "Suspended",
+    idVerified: false,
+    depositReturnsCompleted: 2,
+    averageComplaintResponseHours: 48,
   },
 ];
 

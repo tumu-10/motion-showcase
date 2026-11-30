@@ -1,6 +1,7 @@
 import { dataSource } from "@/lib/data-source";
 import { homeServiceCategories } from "@/lib/home-service-categories";
 import type { DemoHomeServiceProvider, HomeServiceId } from "@/lib/home-services";
+import { isHouseHelpProviderProfile } from "@/lib/house-help";
 
 const storageKey = "propatiz-demo-home-service-providers";
 
@@ -76,6 +77,13 @@ export function createHomeServiceProvider(input: NewHomeServiceProvider) {
   if (input.imageDataUrl && !isProviderImageDataUrl(input.imageDataUrl)) {
     throw new Error("Choose a valid resized provider image.");
   }
+  if (
+    (input.serviceId === "house-help" &&
+      (!input.houseHelpProfile || !input.houseHelpProfile.directoryConsent)) ||
+    (input.houseHelpProfile && !isHouseHelpProviderProfile(input.houseHelpProfile))
+  ) {
+    throw new Error("House help profiles require a complete profile and directory consent.");
+  }
 
   const providers = readHomeServiceProviders();
   if (
@@ -99,9 +107,35 @@ export function createHomeServiceProvider(input: NewHomeServiceProvider) {
     ratingCount: 0,
   };
   const demoHomeServiceProviders = dataSource.demoHomeServiceProviders;
-  const saved = providers.filter((provider) => !demoHomeServiceProviders.some((sample) => sample.id === provider.id));
+  const saved = providers.filter(
+    (provider) => !demoHomeServiceProviders.some((sample) => sample.id === provider.id),
+  );
   localStorage.setItem(storageKey, JSON.stringify([...saved, created]));
   return created;
+}
+
+export function updateHouseHelpProviderProfile(
+  providerId: string,
+  houseHelpProfile: NonNullable<DemoHomeServiceProvider["houseHelpProfile"]>,
+) {
+  if (typeof localStorage === "undefined") {
+    throw new Error("Service providers can only be updated in the browser demo.");
+  }
+  if (!isHouseHelpProviderProfile(houseHelpProfile)) {
+    throw new Error("House help profile is invalid or directory consent is missing.");
+  }
+  const providers = readHomeServiceProviders();
+  const existing = providers.find(
+    (provider) => provider.id === providerId && provider.serviceId === "house-help",
+  );
+  if (!existing) throw new Error("House help provider profile was not found.");
+  const updated = { ...existing, houseHelpProfile };
+  const sampleIds = new Set(dataSource.demoHomeServiceProviders.map((provider) => provider.id));
+  const saved = providers
+    .filter((provider) => !sampleIds.has(provider.id))
+    .map((provider) => (provider.id === providerId ? updated : provider));
+  localStorage.setItem(storageKey, JSON.stringify(saved));
+  return updated;
 }
 
 function isHomeServiceProvider(value: unknown): value is DemoHomeServiceProvider {
@@ -127,7 +161,11 @@ function isHomeServiceProvider(value: unknown): value is DemoHomeServiceProvider
     provider["rating"] >= 0 &&
     typeof provider["ratingCount"] === "number" &&
     Number.isInteger(provider["ratingCount"]) &&
-    provider["ratingCount"] >= 0
+    provider["ratingCount"] >= 0 &&
+    (provider["houseHelpProfile"] === undefined ||
+      isHouseHelpProviderProfile(provider["houseHelpProfile"])) &&
+    (provider["serviceId"] !== "house-help" ||
+      isHouseHelpProviderProfile(provider["houseHelpProfile"]))
   );
 }
 

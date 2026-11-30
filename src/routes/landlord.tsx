@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import {
   BadgeDollarSign,
+  Bot,
   Building2,
   CalendarRange,
   ChartNoAxesCombined,
@@ -10,13 +11,16 @@ import {
   BellRing,
   Settings,
   ShieldCheck,
+  Users,
   WalletCards,
   Wrench,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AdvanceView } from "@/components/landlord/AdvanceView";
+import { AutomationView } from "@/components/landlord/AutomationView";
 import { ComplaintsView } from "@/components/landlord/ComplaintsView";
+import { CaretakerManagementView } from "@/components/landlord/CaretakerManagementView";
 import { EfrisView } from "@/components/landlord/EfrisView";
 import { HomeServicesManagement } from "@/components/landlord/HomeServicesManagement";
 import { MoveInWizard, type MoveInSubmission } from "@/components/landlord/MoveInWizard";
@@ -28,16 +32,23 @@ import { ReportsView } from "@/components/landlord/ReportsView";
 import { ReceiptSettings } from "@/components/landlord/ReceiptSettings";
 import { SecurityView } from "@/components/landlord/SecurityView";
 import { UnitSheet } from "@/components/landlord/UnitSheet";
+import { TenantProfileView } from "@/components/landlord/TenantProfileView";
 import { UraView } from "@/components/landlord/UraView";
 import { UnitsView } from "@/components/landlord/UnitsView";
+import { TenantImportWizard } from "@/components/landlord/TenantImportWizard";
+import { RentScoreApplicantsView } from "@/components/landlord/RentScoreApplicantsView";
 import { DashShell, type NavItem } from "@/components/shared/DashShell";
 import { CalendarView, type CalendarEvent } from "@/components/shared/CalendarView";
 import { formatUGX, getRentStatus } from "@/lib/rent";
 import { getReceiptRecords } from "@/lib/receipt-branding";
-import { createNotification } from "@/lib/notifications";
+import {
+  createNotification,
+  readNotificationPreferences,
+  sendNotification,
+} from "@/lib/notifications";
 import { calculateMoveInTotal, formatCoveredUntil, recordMoveInPayment } from "@/lib/tenancy";
 import { issueDepositReceipt, issueRentReceipt } from "@/lib/receipt-helpers";
-import type { DepositDeduction, Tenancy } from "@/lib/tenancy";
+import type { DepositDeduction, Tenancy, TenantTermination } from "@/lib/tenancy";
 import type { PropertyHomeServiceSettings, HomeServiceRequestStatus } from "@/lib/home-services";
 import {
   addRentPeriodMonths,
@@ -53,10 +64,16 @@ import { useRentDemoData } from "@/lib/useRentDemoData";
 import type { ReportKind } from "@/lib/reports";
 import { setTenantActive, type TenantNotice } from "@/lib/tenant-demo";
 import { defaultLandlordDemoSettings, readLandlordDemoSettings } from "@/lib/demo-settings";
-import type { RentAuditLogEntry } from "@/lib/rent-demo";
+import type {
+  RentAuditLogEntry,
+  RentDemoState,
+  RentScoreApplication,
+  TenantImportBatch,
+} from "@/lib/rent-demo";
 import { dataSource } from "@/lib/data-source";
 import { requireRole } from "@/lib/auth/route-guards";
 import { authService } from "@/lib/auth/auth-service";
+import { isDemoMode } from "@/lib/demo-mode";
 import { LandlordReviewDashboard } from "@/components/auth/LandlordOnboarding";
 import { SessionActivityGuard } from "@/components/auth/SessionActivityGuard";
 import type {
@@ -66,6 +83,14 @@ import type {
   TenantNotification,
   Unit,
 } from "@/lib/sample-data";
+import type { TenantImportPreviewRow } from "@/lib/tenant-import";
+import {
+  caretakerPropertyId,
+  type Caretaker,
+  type CaretakerActivity,
+  type CaretakerPermissions,
+} from "@/lib/caretaker";
+import { normalizeAuthPhone } from "@/lib/auth/auth-service";
 
 export const Route = createFileRoute("/landlord")({
   beforeLoad: () => requireRole("landlord", { allowDemo: true }),
@@ -93,10 +118,12 @@ export const Route = createFileRoute("/landlord")({
 type View =
   | "overview"
   | "units"
+  | "applicants"
   | "complaints"
   | "payments"
   | "calendar"
   | "reports"
+  | "automation"
   | "advance"
   | "security"
   | "notices"
@@ -104,14 +131,13 @@ type View =
   | "ura"
   | "efris"
   | "home-services"
-  | "settings";
+  | "caretakers"
+  | "settings"
+  | "tenant-profile";
 
 function LandlordPage() {
   const session = authService.getSession();
-  if (
-    session?.role === "landlord" &&
-    session.landlordStatus !== "verified"
-  ) {
+  if (session?.role === "landlord" && session.landlordStatus !== "verified") {
     return (
       <SessionActivityGuard>
         <LandlordReviewDashboard />
@@ -126,12 +152,18 @@ function LandlordPage() {
 }
 
 function LandlordDashboard() {
-  const [view, setView] = useState<View>("overview");
+  const [view, setView] = useState<View>("automation");
   const [defaultRentDueDay, setDefaultRentDueDay] = useState(
     defaultLandlordDemoSettings.defaultRentDueDay,
   );
   const [reportsInitialReport, setReportsInitialReport] = useState<ReportKind | undefined>();
   const { data: rentData, setData: setRentData } = useRentDemoData();
+  const signedInLandlord = dataSource.landlords.find(
+    (landlord) =>
+      landlord.contact.toLowerCase() === authService.getOnboarding().name.trim().toLowerCase(),
+  );
+  const landlordId = signedInLandlord?.id ?? dataSource.landlords[0]?.id ?? "ll1";
+  const landlordName = signedInLandlord?.name ?? "Your landlord account";
   const period = currentRentPeriod();
   const units = useMemo(
     () =>
@@ -158,7 +190,9 @@ function LandlordDashboard() {
   const [requests, setRequests] = useState<Complaint[]>(() => dataSource.complaints);
   const [reminded, setReminded] = useState<string[]>([]);
   const [openUnitId, setOpenUnitId] = useState<string | null>(null);
+  const [profileTenancyId, setProfileTenancyId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [presetUnit, setPresetUnit] = useState<string | undefined>();
   const [noticePresetUnitId, setNoticePresetUnitId] = useState<string | undefined>();
 
@@ -172,12 +206,41 @@ function LandlordDashboard() {
     }
   }, []);
 
+  useEffect(() => {
+    const due = rentData.terminations.filter(
+      (termination) =>
+        termination.status === "scheduled" && termination.moveOutDate <= localDateIso(),
+    );
+    if (due.length === 0) return;
+    let nextState = rentData;
+    const actor = authService.getSession()?.userId ?? "demo-landlord";
+    for (const termination of due) {
+      const tenancy = rentData.tenancies.find((item) => item.id === termination.tenancyId);
+      if (tenancy?.accessCode) authService.revokeInvite(tenancy.accessCode);
+      nextState = completeTenantTermination(nextState, termination, actor);
+      const unit = rentData.units.find((item) => item.id === termination.unitId);
+      if (unit) setTenantActive(false, unit.unit);
+    }
+    setRentData(nextState);
+    toast.success(
+      `${due.length} scheduled tenancy termination${due.length === 1 ? "" : "s"} completed.`,
+    );
+  }, [rentData, setRentData]);
+
   const openUnit = units.find((u) => u.id === openUnitId) ?? null;
   const openTenancy = openUnit
     ? (rentData.tenancies.find(
         (tenancy) => tenancy.unitId === openUnit.id && tenancy.status !== "Ended",
       ) ?? null)
     : null;
+  const profileTenancy =
+    rentData.tenancies.find((tenancy) => tenancy.id === profileTenancyId) ?? null;
+  const profileUnit = profileTenancy
+    ? (units.find((unit) => unit.id === profileTenancy.unitId) ?? null)
+    : null;
+  const profileTermination =
+    rentData.terminations.find((termination) => termination.tenancyId === profileTenancy?.id) ??
+    null;
   const openMoveInRequest = openTenancy
     ? (rentData.moveInRequests.find((request) => request.tenancyId === openTenancy.id) ?? null)
     : null;
@@ -185,17 +248,746 @@ function LandlordDashboard() {
     () => units.filter((unit) => !unit.tenant && !unit.pendingMoveIn),
     [units],
   );
+  const caretakerProperties = useMemo(
+    () =>
+      Array.from(
+        new Map(units.map((unit) => [caretakerPropertyId(unit.property), unit.property])),
+      ).map(([id, name]) => ({ id, name })),
+    [units],
+  );
+  const landlordCaretakerIds = useMemo(
+    () =>
+      new Set(
+        rentData.caretakers
+          .filter((caretaker) => caretaker.landlordId === landlordId)
+          .map((caretaker) => caretaker.id),
+      ),
+    [landlordId, rentData.caretakers],
+  );
   const overdueCount = units.filter(
     (u) => u.tenant && getRentStatus(u.daysUntilDue, u.paid) === "overdue",
   ).length;
   const openComplaints = requests.filter((r) => r.stage !== "resolved").length;
 
+  const importTenantRows = async (
+    rows: TenantImportPreviewRow[],
+    fileName: string,
+    createMissingUnits: boolean,
+    onProgress: (progress: number) => void,
+  ): Promise<TenantImportBatch> => {
+    if (!isDemoMode) {
+      throw new Error(
+        "Bulk tenant import is not available until landlord data storage is connected.",
+      );
+    }
+
+    const now = new Date();
+    const today = localDateIso(now);
+    const batchId = `tenant-import-${crypto.randomUUID()}`;
+    const actor = authService.getSession()?.userId ?? "demo-landlord";
+    const landlordName = authService.getOnboarding().name.trim() || "Your landlord";
+    const nextUnits = [...rentData.units];
+    const nextTenancies = [...rentData.tenancies];
+    const nextLedger = [...rentData.ledger];
+    const nextDeposits = [...rentData.depositLedger];
+    const rowResults: TenantImportBatch["results"] = [];
+    const tenancyIds: string[] = [];
+    const unitIds: string[] = [];
+    const createdUnitIds: string[] = [];
+    const previousUnits: Unit[] = [];
+    const ledgerEntryIds: string[] = [];
+    const depositEntryIds: string[] = [];
+    const invites: TenantImportBatch["invites"] = [];
+    const inviteCodes: string[] = [];
+    const preImportLedgerEntryIds = rentData.ledger.map((entry) => entry.id);
+
+    try {
+      for (let index = 0; index < rows.length; index += 1) {
+        const row = rows[index]!;
+        const { value } = row;
+        const unitLabel = `${value.propertyName} · Unit ${value.unit}`;
+        if (row.errors.length > 0) {
+          rowResults.push({
+            rowNumber: row.rowNumber,
+            tenantName: value.tenantName,
+            unitLabel,
+            outcome: "skipped",
+            reason: row.errors.join(" "),
+          });
+        } else {
+          let unit = nextUnits.find(
+            (item) =>
+              item.property.trim().toLocaleLowerCase() ===
+                value.propertyName.trim().toLocaleLowerCase() &&
+              item.unit.trim().toLocaleLowerCase() === value.unit.trim().toLocaleLowerCase(),
+          );
+          const pendingMoveIn = unit
+            ? nextTenancies.some(
+                (tenancy) => tenancy.unitId === unit?.id && tenancy.status === "Pending move-in",
+              )
+            : false;
+          if (unit?.tenant || pendingMoveIn) {
+            rowResults.push({
+              rowNumber: row.rowNumber,
+              tenantName: value.tenantName,
+              unitLabel,
+              outcome: "skipped",
+              reason: "The unit is already occupied or has a pending move-in.",
+            });
+          } else if (!unit && !createMissingUnits) {
+            rowResults.push({
+              rowNumber: row.rowNumber,
+              tenantName: value.tenantName,
+              unitLabel,
+              outcome: "skipped",
+              reason: "Unit not found. Select “Create units” to include this row.",
+            });
+          } else {
+            if (!unit) {
+              unit = {
+                id: `import-unit-${crypto.randomUUID()}`,
+                property: value.propertyName.trim(),
+                unit: value.unit.trim(),
+                tenant: null,
+                phone: "",
+                rent: value.monthlyRent,
+                dueDay: value.dueDay,
+                daysUntilDue: 0,
+                paid: false,
+                leaseEnds: "-",
+              };
+              nextUnits.push(unit);
+              createdUnitIds.push(unit.id);
+            } else if (!previousUnits.some((previous) => previous.id === unit!.id)) {
+              previousUnits.push({ ...unit });
+            }
+
+            const tenancyId = `import-tenancy-${crypto.randomUUID()}`;
+            const tenancy: Tenancy = {
+              id: tenancyId,
+              unitId: unit.id,
+              tenantName: value.tenantName.trim(),
+              phone: value.phone,
+              email: "",
+              monthlyRent: value.monthlyRent,
+              startDate: value.moveInDate,
+              dueDay: value.dueDay,
+              advanceMonths: value.monthsPaidInAdvance,
+              depositMonths: value.securityDepositHeld / value.monthlyRent,
+              advanceAgreedByBoth: false,
+              advanceAgreementNote: "",
+              status: "Active",
+              agreementFile: null,
+              tenantIdType: value.nationalId ? "National ID" : "",
+              tenantIdNumber: value.nationalId.trim(),
+              copyGivenToTenantAt: null,
+              inviteStatus: "Imported, not yet invited",
+              importBatchId: batchId,
+              notes: value.notes.trim(),
+              openingBalanceOwed: value.currentBalanceOwed,
+              inviteOptOut: false,
+            };
+            const code = authService.createInvite({
+              landlordName,
+              propertyName: unit.property,
+              unitName: unit.unit,
+              tenancyId,
+            });
+            const inviteDetails = authService.getInvite(code);
+            tenancy.accessCode = code;
+            if (inviteDetails?.expiresAt) tenancy.accessCodeExpiresAt = inviteDetails.expiresAt;
+            inviteCodes.push(code);
+            invites.push({ tenancyId, code, status: "not-sent" });
+            tenancyIds.push(tenancyId);
+            unitIds.push(unit.id);
+            nextTenancies.unshift(tenancy);
+
+            const openingBalance: LedgerEntry = {
+              id: `import-opening-balance-${crypto.randomUUID()}`,
+              date: formatLedgerDate(today),
+              receivedAt: today,
+              tenant: tenancy.tenantName,
+              unitId: unit.id,
+              unit: unit.unit,
+              amount: value.currentBalanceOwed,
+              method: "Imported",
+              reference: `OPENING-BALANCE-${batchId}-${row.rowNumber}`,
+              status: "Confirmed",
+              entryType: "opening-balance",
+              rentPeriod: currentRentPeriod(now),
+              monthsCovered: 1,
+            };
+            nextLedger.unshift(openingBalance);
+            ledgerEntryIds.push(openingBalance.id);
+
+            if (value.lastPaymentAmount > 0 && value.lastPaymentDate) {
+              const lastPayment: LedgerEntry = {
+                id: `import-payment-${crypto.randomUUID()}`,
+                date: formatLedgerDate(value.lastPaymentDate),
+                receivedAt: value.lastPaymentDate,
+                tenant: tenancy.tenantName,
+                unitId: unit.id,
+                unit: unit.unit,
+                amount: value.lastPaymentAmount,
+                method: "Imported",
+                reference: `LAST-PAYMENT-${batchId}-${row.rowNumber}`,
+                status: "Confirmed",
+                entryType: "payment",
+                rentPeriod: value.lastPaymentDate.slice(0, 7),
+                monthsCovered: 1,
+              };
+              nextLedger.unshift(lastPayment);
+              ledgerEntryIds.push(lastPayment.id);
+            }
+
+            if (value.securityDepositHeld > 0) {
+              const depositId = `import-deposit-${crypto.randomUUID()}`;
+              nextDeposits.unshift({
+                id: depositId,
+                tenancyId,
+                unitId: unit.id,
+                tenant: tenancy.tenantName,
+                unit: unit.unit,
+                amount: value.securityDepositHeld,
+                receivedAt: today,
+                status: "Held",
+                deductions: [],
+                arrearsAtRefund: 0,
+                refundAmount: null,
+                refundRequestedAt: null,
+                resolvedAt: null,
+              });
+              depositEntryIds.push(depositId);
+            }
+
+            const dueDay = value.dueDay;
+            const updatedUnit: Unit = {
+              ...unit,
+              tenant: tenancy.tenantName,
+              phone: value.phone,
+              email: undefined,
+              rent: value.monthlyRent,
+              dueDay,
+              daysUntilDue: dueDay - now.getDate(),
+              paid: false,
+              leaseEnds: new Intl.DateTimeFormat("en-UG", {
+                month: "short",
+                year: "numeric",
+              }).format(
+                new Date(`${addRentPeriodMonths(value.moveInDate.slice(0, 7), 12)}-01T00:00:00`),
+              ),
+              occupants: undefined,
+              occupation: undefined,
+              sex: undefined,
+              pendingMoveIn: false,
+              pendingTenant: undefined,
+              vacantSince: undefined,
+            };
+            const updatedIndex = nextUnits.findIndex((item) => item.id === unit?.id);
+            nextUnits[updatedIndex] = updatedUnit;
+            if (
+              getUnitPeriodCredit(updatedUnit, nextLedger, currentRentPeriod(now)) >=
+              updatedUnit.rent
+            ) {
+              nextUnits[updatedIndex] = { ...updatedUnit, paid: true };
+            }
+            rowResults.push({
+              rowNumber: row.rowNumber,
+              tenantName: value.tenantName,
+              unitLabel,
+              outcome: "created",
+              tenancyId,
+            });
+          }
+        }
+
+        if ((index + 1) % 25 === 0 || index === rows.length - 1) {
+          onProgress(Math.round(((index + 1) / rows.length) * 90));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+      }
+    } catch (error) {
+      for (const code of inviteCodes) authService.revokeInvite(code);
+      throw error;
+    }
+
+    const importedCount = rowResults.filter((result) => result.outcome === "created").length;
+    const skippedCount = rowResults.length - importedCount;
+    const batch: TenantImportBatch = {
+      id: batchId,
+      createdAt: now.toISOString(),
+      actor,
+      fileName,
+      rowCount: rows.length,
+      importedCount,
+      skippedCount,
+      results: rowResults,
+      tenancyIds,
+      unitIds: [...new Set(unitIds)],
+      createdUnitIds,
+      previousUnits,
+      ledgerEntryIds,
+      preImportLedgerEntryIds,
+      depositEntryIds,
+      invites,
+    };
+    const auditEntry: RentAuditLogEntry = {
+      id: `audit-${batchId}`,
+      unitId: batch.unitIds[0] ?? "",
+      actor,
+      createdAt: now.toISOString(),
+      action: "Tenant import",
+      changes: JSON.stringify({
+        batchId,
+        fileName,
+        rowCount: rows.length,
+        importedCount,
+        skippedCount,
+      }),
+    };
+    setRentData({
+      ...rentData,
+      units: nextUnits,
+      tenancies: nextTenancies,
+      ledger: nextLedger,
+      depositLedger: nextDeposits,
+      tenantImportBatches: [batch, ...rentData.tenantImportBatches],
+      auditLog: [auditEntry, ...rentData.auditLog],
+    });
+    onProgress(100);
+    return batch;
+  };
+
+  const undoTenantImport = (batchId: string) => {
+    const batch = rentData.tenantImportBatches.find((item) => item.id === batchId);
+    if (!batch || batch.undoneAt)
+      return { ok: false, reason: "This import is no longer available to undo." };
+    if (Date.now() - new Date(batch.createdAt).getTime() > 24 * 60 * 60 * 1000) {
+      return { ok: false, reason: "Imports can only be undone within 24 hours." };
+    }
+    const baselineEntryIds = new Set([...batch.ledgerEntryIds, ...batch.preImportLedgerEntryIds]);
+    const paymentRecorded = rentData.ledger.some(
+      (entry) =>
+        batch.unitIds.includes(entry.unitId) &&
+        entry.entryType !== "opening-balance" &&
+        !baselineEntryIds.has(entry.id),
+    );
+    if (paymentRecorded) {
+      return {
+        ok: false,
+        reason: "A payment has been recorded on an imported tenant. This import cannot be undone.",
+      };
+    }
+
+    const previousUnits = new Map(batch.previousUnits.map((unit) => [unit.id, unit]));
+    for (const invite of batch.invites) authService.revokeInvite(invite.code);
+    const undoneAt = new Date().toISOString();
+    setRentData((current) => ({
+      ...current,
+      units: current.units
+        .filter((unit) => !batch.createdUnitIds.includes(unit.id))
+        .map((unit) => previousUnits.get(unit.id) ?? unit),
+      tenancies: current.tenancies.filter((tenancy) => !batch.tenancyIds.includes(tenancy.id)),
+      ledger: current.ledger.filter((entry) => !batch.ledgerEntryIds.includes(entry.id)),
+      depositLedger: current.depositLedger.filter(
+        (entry) => !batch.depositEntryIds.includes(entry.id),
+      ),
+      tenantImportBatches: current.tenantImportBatches.map((item) =>
+        item.id === batchId ? { ...item, undoneAt } : item,
+      ),
+      auditLog: [
+        {
+          id: `audit-undo-${batchId}`,
+          unitId: batch.unitIds[0] ?? "",
+          actor: authService.getSession()?.userId ?? "demo-landlord",
+          createdAt: undoneAt,
+          action: "Tenant import undone",
+          changes: JSON.stringify({ batchId, fileName: batch.fileName }),
+        },
+        ...current.auditLog,
+      ],
+    }));
+    return { ok: true };
+  };
+
+  const sendTenantInvites = (batchId: string, channel: "sms" | "whatsapp") => {
+    const batch = rentData.tenantImportBatches.find((item) => item.id === batchId);
+    if (!batch || batch.undoneAt) {
+      return { sent: 0, queued: 0, skipped: 0, message: "This import is no longer available." };
+    }
+    const preferences = readNotificationPreferences();
+    const now = new Date();
+    const localHour = Number(
+      new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Africa/Kampala",
+        hour: "2-digit",
+        hourCycle: "h23",
+      }).format(now),
+    );
+    const isQuietHours = localHour < 7 || localHour >= 21;
+    const queuedUntil = isQuietHours ? nextKampalaInviteTime(now) : undefined;
+    let sent = 0;
+    let queued = 0;
+    let skipped = 0;
+    const updatedInvites = batch.invites.map((invite) => {
+      if (invite.status === "sent" || invite.status === "opted-out") return invite;
+      const tenancy = rentData.tenancies.find((item) => item.id === invite.tenancyId);
+      if (!tenancy || tenancy.inviteOptOut || !preferences.tenant[channel]) {
+        skipped += 1;
+        return { ...invite, status: "opted-out" as const, channel };
+      }
+      if (isQuietHours) {
+        queued += 1;
+        return { ...invite, status: "queued" as const, channel, queuedUntil };
+      }
+      const unit = rentData.units.find((item) => item.id === tenancy.unitId);
+      if (!unit) throw new Error("The unit for an imported tenant invitation could not be found.");
+      const inviteUrl = `${window.location.origin}/join/${invite.code}`;
+      const delivery = sendNotification(tenancy.phone, channel, "tenant-import-invite", {
+        id: `tenant-import-invite:${batchId}:${tenancy.id}:${channel}`,
+        audience: "tenant",
+        unitId: unit.id,
+        unit: unit.unit,
+        kind: "update",
+        title: "Your landlord invited you to Propatiz",
+        message: `Join ${unit.property} · Unit ${unit.unit} on Propatiz. Use invite code ${invite.code}: ${inviteUrl}`,
+        createdAt: now.toISOString(),
+        read: false,
+      });
+      if (delivery.status === "disabled") {
+        queued += 1;
+        return { ...invite, status: "queued" as const, channel };
+      }
+      sent += 1;
+      return { ...invite, status: "sent" as const, channel };
+    });
+    const updatedTenancies = rentData.tenancies.map((tenancy) => {
+      const invite = updatedInvites.find((item) => item.tenancyId === tenancy.id);
+      if (!invite) return tenancy;
+      if (invite.status === "sent") return { ...tenancy, inviteStatus: "Invited" as const };
+      if (invite.status === "queued") return { ...tenancy, inviteStatus: "Invite queued" as const };
+      return tenancy;
+    });
+    setRentData({
+      ...rentData,
+      tenancies: updatedTenancies,
+      tenantImportBatches: rentData.tenantImportBatches.map((item) =>
+        item.id === batchId ? { ...item, invites: updatedInvites } : item,
+      ),
+    });
+    return {
+      sent,
+      queued,
+      skipped,
+      ...(queued > 0 && !isQuietHours
+        ? { message: "Channel is not configured; no messages were sent." }
+        : isQuietHours
+          ? { message: "Quiet hours: invitations were queued for 7am Kampala time." }
+          : {}),
+    };
+  };
+
+  const createTenantAccessCode = (
+    tenancy: Tenancy,
+    unit: Unit,
+    action = "Tenant access code created",
+  ) => {
+    const code = authService.createInvite({
+      landlordName: authService.getOnboarding().name.trim() || "Your landlord",
+      propertyName: unit.property,
+      unitName: unit.unit,
+      tenancyId: tenancy.id,
+    });
+    const invite = authService.getInvite(code);
+    if (!invite?.expiresAt) throw new Error("The new tenant access code could not be verified.");
+    setRentData((current) => ({
+      ...current,
+      tenancies: current.tenancies.map((item) =>
+        item.id === tenancy.id
+          ? {
+              ...item,
+              accessCode: code,
+              accessCodeExpiresAt: invite.expiresAt,
+              inviteStatus: "Imported, not yet invited",
+            }
+          : item,
+      ),
+      auditLog: [
+        {
+          id: `audit-access-code-${crypto.randomUUID()}`,
+          unitId: unit.id,
+          actor: authService.getSession()?.userId ?? "demo-landlord",
+          createdAt: new Date().toISOString(),
+          action,
+          changes: `A single-use access code was issued for ${tenancy.tenantName}.`,
+        },
+        ...current.auditLog,
+      ],
+    }));
+    return code;
+  };
+
+  const inviteCaretaker = (input: {
+    name: string;
+    phone: string;
+    propertyIds: string[];
+    permissions: CaretakerPermissions;
+    expenseApprovalLimit: number;
+  }) => {
+    if (!isDemoMode) throw new Error("Caretaker invites require connected backend storage.");
+    const phone = normalizeAuthPhone(input.phone);
+    if (!phone) throw new Error("Enter a valid MTN or Airtel number.");
+    if (
+      rentData.caretakers.some(
+        (caretaker) => caretaker.phone === phone && caretaker.status !== "removed",
+      )
+    ) {
+      throw new Error("A caretaker with this phone is already on your team.");
+    }
+    const id = `caretaker-${crypto.randomUUID()}`;
+    const assignedNames = caretakerProperties
+      .filter((property) => input.propertyIds.includes(property.id))
+      .map((property) => property.name);
+    if (assignedNames.length === 0) throw new Error("Choose at least one assigned property.");
+    const code = authService.createInvite({
+      landlordName: landlordName,
+      propertyName: assignedNames.join(", "),
+      unitName: "Caretaker access",
+      role: "caretaker",
+      caretakerId: id,
+    });
+    const now = new Date().toISOString();
+    const caretaker: Caretaker = {
+      id,
+      landlordId,
+      name: input.name,
+      phone,
+      propertyIds: input.propertyIds,
+      permissions: input.permissions,
+      expenseApprovalLimit: input.expenseApprovalLimit,
+      status: "invited",
+      inviteCode: code,
+      createdAt: now,
+      joinedAt: null,
+      suspendedAt: null,
+      removedAt: null,
+    };
+    const events: CaretakerActivity[] = input.propertyIds.map((propertyId) => ({
+      id: `caretaker-activity-${crypto.randomUUID()}`,
+      caretakerId: id,
+      propertyId,
+      action: "Caretaker invited",
+      createdAt: now,
+      details: input.name,
+    }));
+    setRentData((current) => ({
+      ...current,
+      caretakers: [caretaker, ...current.caretakers],
+      caretakerActivity: [...events, ...current.caretakerActivity],
+    }));
+    return code;
+  };
+
+  const saveCaretakerControls = (
+    caretakerId: string,
+    permissions: CaretakerPermissions,
+    expenseApprovalLimit: number,
+  ) => {
+    const now = new Date().toISOString();
+    setRentData((current) => {
+      const caretaker = current.caretakers.find((item) => item.id === caretakerId);
+      if (!caretaker || caretaker.landlordId !== landlordId) return current;
+      return {
+        ...current,
+        caretakers: current.caretakers.map((item) =>
+          item.id === caretakerId ? { ...item, permissions, expenseApprovalLimit } : item,
+        ),
+        caretakerActivity: [
+          ...caretaker.propertyIds.map((propertyId) => ({
+            id: `caretaker-activity-${crypto.randomUUID()}`,
+            caretakerId,
+            propertyId,
+            action: "Caretaker permissions updated",
+            createdAt: now,
+            details: "Access permissions and expense approval limit changed.",
+          })),
+          ...current.caretakerActivity,
+        ],
+      };
+    });
+  };
+
+  const changeCaretakerStatus = (caretaker: Caretaker, status: "suspended" | "removed") => {
+    if (caretaker.landlordId !== landlordId) return;
+    const now = new Date().toISOString();
+    if (caretaker.inviteCode) authService.revokeInvite(caretaker.inviteCode);
+    authService.revokeCaretakerAccess(caretaker.id);
+    setRentData((current) => ({
+      ...current,
+      caretakers: current.caretakers.map((item) =>
+        item.id === caretaker.id
+          ? {
+              ...item,
+              status,
+              inviteCode: null,
+              suspendedAt: status === "suspended" ? now : item.suspendedAt,
+              removedAt: status === "removed" ? now : item.removedAt,
+            }
+          : item,
+      ),
+      caretakerActivity: [
+        ...caretaker.propertyIds.map((propertyId) => ({
+          id: `caretaker-activity-${crypto.randomUUID()}`,
+          caretakerId: caretaker.id,
+          propertyId,
+          action: status === "removed" ? "Caretaker removed" : "Caretaker suspended",
+          createdAt: now,
+          details: "Access was revoked immediately in this demo browser.",
+        })),
+        ...current.caretakerActivity,
+      ],
+    }));
+    toast.success(status === "removed" ? "Caretaker removed." : "Caretaker access suspended.");
+  };
+
+  const reviewCaretakerExpense = (expenseId: string, decision: "approved" | "rejected") => {
+    const expense = rentData.caretakerExpenses.find(
+      (item) =>
+        item.id === expenseId &&
+        item.status === "awaiting-approval" &&
+        landlordCaretakerIds.has(item.caretakerId),
+    );
+    if (!expense) {
+      toast.error("This expense is no longer waiting for your decision.");
+      return;
+    }
+    const now = new Date().toISOString();
+    setRentData((current) => ({
+      ...current,
+      caretakerExpenses: current.caretakerExpenses.map((expense) =>
+        expense.id === expenseId &&
+        expense.status === "awaiting-approval" &&
+        landlordCaretakerIds.has(expense.caretakerId)
+          ? { ...expense, status: decision, reviewedAt: now, reviewedBy: landlordName }
+          : expense,
+      ),
+      auditLog: [
+        {
+          id: `caretaker-expense-review:${expenseId}:${now}`,
+          unitId: "portfolio",
+          actor: landlordName,
+          createdAt: now,
+          action: `Caretaker expense ${decision}`,
+          changes: `${expense.category} expense of UGX ${expense.amount.toLocaleString("en-UG")} reviewed.`,
+        },
+        ...current.auditLog,
+      ],
+    }));
+    toast.success(decision === "approved" ? "Expense approved." : "Expense rejected.");
+  };
+
+  const editCaretakerExpense = (expenseId: string, patch: { amount: number; note: string }) => {
+    if (!Number.isSafeInteger(patch.amount) || patch.amount <= 0 || !patch.note.trim()) {
+      toast.error("Enter a positive whole-UGX amount and a note before saving.");
+      return;
+    }
+    const expense = rentData.caretakerExpenses.find(
+      (item) =>
+        item.id === expenseId &&
+        item.status === "awaiting-approval" &&
+        landlordCaretakerIds.has(item.caretakerId),
+    );
+    if (!expense) {
+      toast.error("This expense is no longer waiting for your decision.");
+      return;
+    }
+    const now = new Date().toISOString();
+    setRentData((current) => {
+      const expense = current.caretakerExpenses.find(
+        (item) =>
+          item.id === expenseId &&
+          item.status === "awaiting-approval" &&
+          landlordCaretakerIds.has(item.caretakerId),
+      );
+      if (!expense) return current;
+      return {
+        ...current,
+        caretakerExpenses: current.caretakerExpenses.map((item) =>
+          item.id === expenseId ? { ...item, amount: patch.amount, note: patch.note.trim() } : item,
+        ),
+        auditLog: [
+          {
+            id: `caretaker-expense-edit:${expenseId}:${now}`,
+            unitId: "portfolio",
+            actor: landlordName,
+            createdAt: now,
+            action: "Caretaker expense edited",
+            changes: `UGX ${expense.amount.toLocaleString("en-UG")} changed to UGX ${patch.amount.toLocaleString("en-UG")}; note updated.`,
+          },
+          ...current.auditLog,
+        ],
+      };
+    });
+    toast.success("Expense changes saved for review.");
+  };
+
+  const reviewCaretakerCashPayment = (paymentId: string, decision: "approved" | "rejected") => {
+    const now = new Date();
+    const reviewedAt = now.toISOString();
+    setRentData((current) => {
+      const payment = current.caretakerCashPayments.find(
+        (entry) =>
+          entry.id === paymentId &&
+          entry.status === "awaiting-approval" &&
+          landlordCaretakerIds.has(entry.caretakerId),
+      );
+      if (!payment) return current;
+      const unit = current.units.find((item) => item.id === payment.unitId);
+      const approvedLedgerEntry: LedgerEntry | null =
+        decision === "approved" && unit
+          ? {
+              id: `caretaker-cash-${payment.id}`,
+              date: new Intl.DateTimeFormat("en-UG", { day: "numeric", month: "short" }).format(
+                now,
+              ),
+              receivedAt: payment.receivedAt,
+              tenant: payment.tenantName,
+              unitId: unit.id,
+              unit: unit.unit,
+              amount: payment.amount,
+              method: "Cash",
+              reference: `Caretaker cash · ${payment.id}`,
+              status: "Confirmed",
+              rentPeriod: getNextUncoveredRentPeriod(unit, current.ledger, currentRentPeriod(now)),
+              monthsCovered: 1,
+            }
+          : null;
+      return {
+        ...current,
+        caretakerCashPayments: current.caretakerCashPayments.map((entry) =>
+          entry.id === paymentId
+            ? { ...entry, status: decision, reviewedAt, reviewedBy: landlordName }
+            : entry,
+        ),
+        ...(approvedLedgerEntry ? { ledger: [approvedLedgerEntry, ...current.ledger] } : {}),
+      };
+    });
+    toast.success(
+      decision === "approved"
+        ? "Cash payment approved and added to the rent ledger."
+        : "Cash payment rejected; it was not added to the rent ledger.",
+    );
+  };
+
   const nav: NavItem<View>[] = [
     { id: "overview", label: "Overview", icon: LayoutGrid },
     { id: "units", label: "Units", icon: Building2, badge: overdueCount },
+    { id: "applicants", label: "Applicants", icon: Users, mobileMore: true },
+    { id: "caretakers", label: "Caretakers", icon: Users, mobileMore: true },
     { id: "complaints", label: "Repairs", icon: MessageSquareText, badge: openComplaints },
     { id: "payments", label: "Payments", icon: WalletCards },
     { id: "reports", label: "Reports", icon: ChartNoAxesCombined },
+    { id: "automation", label: "Autopilot", icon: Bot, mobileMore: true },
     {
       id: "notifications",
       label: "Notifications",
@@ -964,7 +1756,19 @@ function LandlordDashboard() {
         Math.min(dataSource.stageOrder.indexOf(request.stage) + 1, dataSource.stageOrder.length - 1)
       ];
     if (!next || next === request.stage) return;
-    setRequests((list) => list.map((item) => (item.id === id ? { ...item, stage: next } : item)));
+    const changedAt = new Date().toISOString();
+    setRequests((list) =>
+      list.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              stage: next,
+              ...(item.firstResponseAt ? {} : { firstResponseAt: changedAt }),
+              ...(next === "resolved" ? { resolvedAt: changedAt } : {}),
+            }
+          : item,
+      ),
+    );
     const unit = units.find(
       (item) => item.unit === request.unit && item.property === request.property,
     );
@@ -1017,6 +1821,80 @@ function LandlordDashboard() {
           onOpenUnit={(u) => setOpenUnitId(u.id)}
         />
       )}
+      {view === "applicants" && (
+        <RentScoreApplicantsView
+          landlordName={landlordName}
+          applications={rentData.rentScoreApplications.filter(
+            (application) => application.landlordId === landlordId,
+          )}
+          consents={rentData.rentScoreConsents}
+          onViewScore={(application: RentScoreApplication) => {
+            const consent = rentData.rentScoreConsents.find(
+              (item) =>
+                item.applicationId === application.id &&
+                item.tenancyId === application.tenancyId &&
+                item.landlordId === landlordId &&
+                !item.revokedAt,
+            );
+            if (!consent || !application.scoreSnapshot) {
+              toast.error("The tenant has not consented to share this Rent Score.");
+              return;
+            }
+            const viewedAt = new Date().toISOString();
+            const viewRecord = {
+              id: `rent-score-view-${crypto.randomUUID()}`,
+              tenancyId: application.tenancyId,
+              unitId: application.unitId ?? "",
+              tenantName: application.tenantName,
+              landlordId,
+              landlordName,
+              viewedAt,
+            };
+            setRentData((current) => ({
+              ...current,
+              rentScoreViews: [viewRecord, ...current.rentScoreViews],
+              auditLog: application.unitId
+                ? [
+                    {
+                      id: `audit-${viewRecord.id}`,
+                      unitId: application.unitId,
+                      actor: landlordId,
+                      createdAt: viewedAt,
+                      action: "Landlord viewed a tenant Rent Score",
+                      changes: `${landlordName} viewed the score for ${application.tenantName}.`,
+                    },
+                    ...current.auditLog,
+                  ]
+                : current.auditLog,
+            }));
+          }}
+        />
+      )}
+      {view === "caretakers" && (
+        <CaretakerManagementView
+          caretakers={rentData.caretakers.filter(
+            (caretaker) => caretaker.landlordId === landlordId,
+          )}
+          properties={caretakerProperties}
+          expenses={rentData.caretakerExpenses.filter((expense) =>
+            landlordCaretakerIds.has(expense.caretakerId),
+          )}
+          cashPayments={rentData.caretakerCashPayments.filter((payment) =>
+            landlordCaretakerIds.has(payment.caretakerId),
+          )}
+          activity={rentData.caretakerActivity.filter((entry) =>
+            landlordCaretakerIds.has(entry.caretakerId),
+          )}
+          complaintUpdates={rentData.caretakerComplaintUpdates.filter((update) =>
+            landlordCaretakerIds.has(update.caretakerId),
+          )}
+          onInvite={inviteCaretaker}
+          onSaveControls={saveCaretakerControls}
+          onChangeStatus={changeCaretakerStatus}
+          onReviewExpense={reviewCaretakerExpense}
+          onReviewCashPayment={reviewCaretakerCashPayment}
+        />
+      )}
       {view === "units" && (
         <UnitsView
           units={units}
@@ -1025,6 +1903,7 @@ function LandlordDashboard() {
             setPresetUnit(undefined);
             setAddOpen(true);
           }}
+          onImportTenants={() => setImportOpen(true)}
           onOpenReports={() => setView("reports")}
         />
       )}
@@ -1050,6 +1929,94 @@ function LandlordDashboard() {
           complaints={requests}
           tenancies={rentData.tenancies}
           receipts={getReceiptRecords()}
+        />
+      )}
+      {view === "automation" && (
+        <AutomationView
+          landlordId={landlordId}
+          landlordName={landlordName}
+          rentData={rentData}
+          units={units}
+          complaints={requests}
+          caretakers={rentData.caretakers.filter(
+            (caretaker) => caretaker.landlordId === landlordId,
+          )}
+          onExpenseDecision={reviewCaretakerExpense}
+          onExpenseEdit={editCaretakerExpense}
+          onAudit={(run) => {
+            setRentData((current) => ({
+              ...current,
+              auditLog: [
+                {
+                  id: `autopilot:${run.id}`,
+                  unitId: run.unitId ?? "portfolio",
+                  actor: run.actor,
+                  createdAt: run.finishedAt,
+                  action: `Autopilot: ${run.outcome}`,
+                  changes: run.result,
+                },
+                ...current.auditLog,
+              ],
+            }));
+          }}
+          onPaymentMatched={(paymentId) => {
+            setRentData((current) => ({
+              ...current,
+              ledger: current.ledger.map((entry) =>
+                entry.id === paymentId ? { ...entry, status: "Confirmed" } : entry,
+              ),
+            }));
+          }}
+          onNotification={(notification) => {
+            setRentData((current) => {
+              if (current.notifications.some((item) => item.id === notification.id)) return current;
+              return { ...current, notifications: [notification, ...current.notifications] };
+            });
+          }}
+          onComplaintAcknowledged={(complaintId, finishedAt) => {
+            const complaint = requests.find((item) => item.id === complaintId);
+            if (!complaint) return;
+            setRequests((current) =>
+              current.map((item) =>
+                item.id === complaintId
+                  ? { ...item, stage: "assigned", firstResponseAt: finishedAt }
+                  : item,
+              ),
+            );
+            const caretaker = rentData.caretakers.find(
+              (item) =>
+                item.landlordId === landlordId &&
+                item.status === "active" &&
+                item.permissions.manageComplaints &&
+                item.propertyIds.includes(caretakerPropertyId(complaint.property)),
+            );
+            if (caretaker) {
+              setRentData((current) => {
+                if (
+                  current.caretakerComplaintUpdates.some((item) => item.complaintId === complaintId)
+                ) {
+                  return current;
+                }
+                return {
+                  ...current,
+                  caretakerComplaintUpdates: [
+                    {
+                      id: `autopilot-complaint:${complaintId}`,
+                      caretakerId: caretaker.id,
+                      propertyId: caretakerPropertyId(complaint.property),
+                      complaintId,
+                      status: "acknowledged",
+                      vendor: "",
+                      note: "Acknowledged and assigned by Propatiz Autopilot.",
+                      photoDataUrl: null,
+                      createdAt: finishedAt,
+                    },
+                    ...current.caretakerComplaintUpdates,
+                  ],
+                };
+              });
+            }
+          }}
         />
       )}
       {view === "advance" && (
@@ -1161,6 +2128,7 @@ function LandlordDashboard() {
         <HomeServicesManagement
           properties={[...new Set(rentData.units.map((unit) => unit.property))]}
           requests={rentData.homeServiceRequests}
+          houseHelpBookings={rentData.houseHelpBookings}
           settings={rentData.propertyHomeServiceSettings}
           onSaveSettings={(property, updates: Partial<PropertyHomeServiceSettings>) =>
             setRentData((current) => {
@@ -1192,12 +2160,371 @@ function LandlordDashboard() {
               ),
             }));
           }}
+          onHouseHelpEntryDecision={(id, decision) => {
+            const booking = rentData.houseHelpBookings.find((item) => item.id === id);
+            if (!booking || booking.entryApproval !== "pending") return;
+            const now = new Date().toISOString();
+            const unit = rentData.units.find((item) => item.id === booking.unitId);
+            const notification = createNotification({
+              id: `house-help-entry:${booking.id}:${decision}`,
+              audience: "tenant",
+              ...(unit ? { unitId: unit.id } : {}),
+              unit: booking.unit,
+              kind: "update",
+              title:
+                decision === "approved" ? "House-help entry approved" : "House-help entry declined",
+              message:
+                decision === "approved"
+                  ? `${booking.providerName} is approved to enter ${booking.property} on ${booking.scheduledDate}.`
+                  : `Entry for ${booking.providerName} at ${booking.property} was not approved.`,
+              createdAt: now,
+              read: false,
+            });
+            setRentData((current) => ({
+              ...current,
+              houseHelpBookings: current.houseHelpBookings.map((item) =>
+                item.id === booking.id
+                  ? {
+                      ...item,
+                      entryApproval: decision,
+                      timeline: [
+                        ...item.timeline,
+                        {
+                          status: item.status,
+                          actor: "landlord",
+                          createdAt: now,
+                          note:
+                            decision === "approved"
+                              ? "Landlord approved compound entry."
+                              : "Landlord declined compound entry.",
+                        },
+                      ],
+                    }
+                  : item,
+              ),
+              notifications: [notification, ...current.notifications],
+            }));
+            toast.success(
+              decision === "approved" ? "Provider entry approved." : "Provider entry denied.",
+            );
+          }}
         />
       )}
       {view === "settings" && (
         <ReceiptSettings
           defaultRentDueDay={defaultRentDueDay}
           onDefaultRentDueDayChange={setDefaultRentDueDay}
+        />
+      )}
+      {view === "tenant-profile" && profileTenancy && profileUnit && (
+        <TenantProfileView
+          unit={profileUnit}
+          tenancy={profileTenancy}
+          ledger={ledger}
+          deposits={rentData.depositLedger}
+          complaints={requests}
+          audits={rentData.auditLog.filter((entry) => entry.unitId === profileUnit.id)}
+          termination={profileTermination}
+          scoreDisputes={rentData.rentScoreDisputes.filter(
+            (dispute) => dispute.tenancyId === profileTenancy.id,
+          )}
+          canViewRentScore={
+            profileTenancy.status === "Active" ||
+            profileTenancy.status === "Ending" ||
+            rentData.rentScoreConsents.some(
+              (consent) =>
+                consent.tenancyId === profileTenancy.id &&
+                consent.landlordId === landlordId &&
+                !consent.revokedAt &&
+                rentData.rentScoreApplications.some(
+                  (application) =>
+                    application.id === consent.applicationId &&
+                    application.tenancyId === profileTenancy.id,
+                ),
+            )
+          }
+          accessCode={profileTenancy.accessCode ?? null}
+          accessCodeExpiresAt={profileTenancy.accessCodeExpiresAt ?? null}
+          onBack={() => {
+            setProfileTenancyId(null);
+            setView("units");
+          }}
+          onGenerateAccessCode={() => {
+            try {
+              createTenantAccessCode(profileTenancy, profileUnit);
+              toast.success("A single-use access code was created.");
+            } catch (error) {
+              toast.error("Could not create an access code.", {
+                description: error instanceof Error ? error.message : "Please try again.",
+              });
+            }
+          }}
+          onRegenerateAccessCode={() => {
+            try {
+              if (profileTenancy.accessCode) authService.revokeInvite(profileTenancy.accessCode);
+              authService.unlinkTenant(profileTenancy.id);
+              createTenantAccessCode(profileTenancy, profileUnit, "Tenant access code regenerated");
+              toast.success("The previous code was invalidated.");
+            } catch (error) {
+              toast.error("Could not regenerate the access code.", {
+                description: error instanceof Error ? error.message : "Please try again.",
+              });
+            }
+          }}
+          onSendAccessCode={(channel) => {
+            if (profileTenancy.inviteOptOut) {
+              toast.error("This tenant has opted out of messages.");
+              return;
+            }
+            try {
+              const code =
+                profileTenancy.accessCode ?? createTenantAccessCode(profileTenancy, profileUnit);
+              const now = new Date();
+              const localHour = Number(
+                new Intl.DateTimeFormat("en-GB", {
+                  timeZone: "Africa/Kampala",
+                  hour: "2-digit",
+                  hourCycle: "h23",
+                }).format(now),
+              );
+              if (localHour < 7 || localHour >= 21) {
+                setRentData((current) => ({
+                  ...current,
+                  tenancies: current.tenancies.map((item) =>
+                    item.id === profileTenancy.id
+                      ? { ...item, inviteStatus: "Invite queued" }
+                      : item,
+                  ),
+                  tenantImportBatches: current.tenantImportBatches.map((batch) => ({
+                    ...batch,
+                    invites: batch.invites.map((invite) =>
+                      invite.tenancyId === profileTenancy.id
+                        ? {
+                            ...invite,
+                            status: "queued",
+                            channel,
+                            queuedUntil: nextKampalaInviteTime(now),
+                          }
+                        : invite,
+                    ),
+                  })),
+                }));
+                toast.info("Quiet hours are in effect; the invite is queued for 7am Kampala time.");
+                return;
+              }
+              const preferences = readNotificationPreferences();
+              if (!preferences.tenant[channel]) {
+                toast.error("This tenant has disabled that notification channel.");
+                return;
+              }
+              const delivery = sendNotification(
+                profileTenancy.phone,
+                channel,
+                "tenant-profile-access-code",
+                {
+                  id: `tenant-profile-invite:${profileTenancy.id}:${code}`,
+                  audience: "tenant",
+                  unitId: profileUnit.id,
+                  unit: profileUnit.unit,
+                  kind: "update",
+                  title: "Your Propatiz tenant access code",
+                  message: `Join ${profileUnit.property} · Unit ${profileUnit.unit} at ${window.location.origin}/join/${code}. Code: ${code}. It expires in 14 days.`,
+                  createdAt: now.toISOString(),
+                  read: false,
+                },
+              );
+              setRentData((current) => ({
+                ...current,
+                tenancies: current.tenancies.map((item) =>
+                  item.id === profileTenancy.id ? { ...item, inviteStatus: "Invite queued" } : item,
+                ),
+              }));
+              toast.error("The message could not be sent.", { description: delivery.note });
+            } catch (error) {
+              toast.error("Could not queue the tenant invite.", {
+                description: error instanceof Error ? error.message : "Please try again.",
+              });
+            }
+          }}
+          onUnlinkPhone={() => {
+            if (profileTenancy.accessCode) authService.revokeInvite(profileTenancy.accessCode);
+            authService.unlinkTenant(profileTenancy.id);
+            setRentData((current) => ({
+              ...current,
+              tenancies: current.tenancies.map((item) =>
+                item.id === profileTenancy.id
+                  ? {
+                      ...item,
+                      accessCode: undefined,
+                      accessCodeExpiresAt: undefined,
+                      accessCodeLinkedAt: undefined,
+                      inviteStatus: "Imported, not yet invited",
+                    }
+                  : item,
+              ),
+              auditLog: [
+                {
+                  id: `audit-unlink-${crypto.randomUUID()}`,
+                  unitId: profileUnit.id,
+                  actor: authService.getSession()?.userId ?? "demo-landlord",
+                  createdAt: new Date().toISOString(),
+                  action: "Tenant phone unlinked",
+                  changes: `Access to ${profileUnit.property} · Unit ${profileUnit.unit} was revoked.`,
+                },
+                ...current.auditLog,
+              ],
+            }));
+            toast.success("Tenant access was unlinked.");
+          }}
+          onSaveAgreement={(fileName, dataUrl) => {
+            const createdAt = new Date().toISOString();
+            setRentData((current) => ({
+              ...current,
+              tenancies: current.tenancies.map((item) =>
+                item.id === profileTenancy.id
+                  ? { ...item, agreementFileName: fileName, agreementDataUrl: dataUrl }
+                  : item,
+              ),
+              auditLog: [
+                {
+                  id: `audit-agreement-${crypto.randomUUID()}`,
+                  unitId: profileUnit.id,
+                  actor: authService.getSession()?.userId ?? "demo-landlord",
+                  createdAt,
+                  action: "Tenancy agreement uploaded",
+                  changes: `Agreement file ${fileName} was attached to ${profileTenancy.tenantName}.`,
+                },
+                ...current.auditLog,
+              ],
+            }));
+          }}
+          onRevealNationalId={(pin) => {
+            if (!authService.verifyCurrentPin(pin)) return false;
+            setRentData((current) => ({
+              ...current,
+              auditLog: [
+                {
+                  id: `audit-national-id-${crypto.randomUUID()}`,
+                  unitId: profileUnit.id,
+                  actor: authService.getSession()?.userId ?? "demo-landlord",
+                  createdAt: new Date().toISOString(),
+                  action: "National ID viewed",
+                  changes: `Full national ID was viewed for ${profileTenancy.tenantName}.`,
+                },
+                ...current.auditLog,
+              ],
+            }));
+            return true;
+          }}
+          onStartTermination={(record) => {
+            const now = new Date().toISOString();
+            const actor = authService.getSession()?.userId ?? "demo-landlord";
+            const termination: TenantTermination = {
+              ...record,
+              id: `termination-${crypto.randomUUID()}`,
+              createdAt: now,
+              createdBy: actor,
+            };
+            if (termination.status === "completed") {
+              setRentData((current) => completeTenantTermination(current, termination, actor));
+              if (profileTenancy.accessCode) authService.revokeInvite(profileTenancy.accessCode);
+              setTenantActive(false, profileUnit.unit);
+              toast.success("Tenancy ended and the unit is now vacant.");
+              return;
+            }
+            setRentData((current) => ({
+              ...current,
+              terminations: [termination, ...current.terminations],
+              tenancies: current.tenancies.map((item) =>
+                item.id === profileTenancy.id ? { ...item, status: "Ending" } : item,
+              ),
+              auditLog: [
+                {
+                  id: `audit-termination-${termination.id}`,
+                  unitId: profileUnit.id,
+                  actor,
+                  createdAt: now,
+                  action: "Tenancy termination scheduled",
+                  changes: `Move-out scheduled for ${termination.moveOutDate}.`,
+                },
+                ...current.auditLog,
+              ],
+            }));
+            toast.success("Move-out date recorded.", {
+              description: `The unit remains occupied until ${termination.moveOutDate}.`,
+            });
+          }}
+          onDispute={(terminationId, lineItemId, comment) => {
+            const now = new Date().toISOString();
+            const dispute = {
+              id: `dispute-${crypto.randomUUID()}`,
+              lineItemId,
+              tenant: profileTenancy.tenantName,
+              comment: comment.trim(),
+              createdAt: now,
+            };
+            setRentData((current) => ({
+              ...current,
+              terminations: current.terminations.map((item) =>
+                item.id === terminationId
+                  ? { ...item, disputes: [...item.disputes, dispute] }
+                  : item,
+              ),
+              auditLog: [
+                {
+                  id: `audit-dispute-${dispute.id}`,
+                  unitId: profileUnit.id,
+                  actor: authService.getSession()?.userId ?? "demo-landlord",
+                  createdAt: now,
+                  action: "Tenant disputed final-statement item",
+                  changes: `${profileTenancy.tenantName}: ${comment.trim()}`,
+                },
+                ...current.auditLog,
+              ],
+            }));
+          }}
+          onRentScoreView={() => {
+            const canView =
+              profileTenancy.status === "Active" ||
+              profileTenancy.status === "Ending" ||
+              rentData.rentScoreConsents.some(
+                (consent) =>
+                  consent.tenancyId === profileTenancy.id &&
+                  consent.landlordId === landlordId &&
+                  !consent.revokedAt &&
+                  rentData.rentScoreApplications.some(
+                    (application) =>
+                      application.id === consent.applicationId &&
+                      application.tenancyId === profileTenancy.id,
+                  ),
+              );
+            if (!canView) return;
+            const viewedAt = new Date().toISOString();
+            const viewRecord = {
+              id: `rent-score-view-${crypto.randomUUID()}`,
+              tenancyId: profileTenancy.id,
+              unitId: profileUnit.id,
+              tenantName: profileTenancy.tenantName,
+              landlordId,
+              landlordName,
+              viewedAt,
+            };
+            setRentData((current) => ({
+              ...current,
+              rentScoreViews: [viewRecord, ...current.rentScoreViews],
+              auditLog: [
+                {
+                  id: `audit-${viewRecord.id}`,
+                  unitId: profileUnit.id,
+                  actor: landlordId,
+                  createdAt: viewedAt,
+                  action: "Landlord viewed a tenant Rent Score",
+                  changes: `${landlordName} viewed the score for ${profileTenancy.tenantName}.`,
+                },
+                ...current.auditLog,
+              ],
+            }));
+          }}
         />
       )}
 
@@ -1218,51 +2545,52 @@ function LandlordDashboard() {
         amountForMonths={(monthsCovered) =>
           openUnit ? getUnitRentChargeForMonths(openUnit, ledger, period, monthsCovered) : 0
         }
-        onMoveOut={() => {
-          if (!openUnit) return;
-          const endingNotification = createNotification({
-            id: `tenancy-ending:tenant:${openUnit.id}:${Date.now()}`,
-            audience: "tenant",
-            eventType: "tenancy-ending",
-            unitId: openUnit.id,
-            unit: openUnit.unit,
-            kind: "update",
-            title: "Tenancy ending recorded",
-            message: `Your tenancy at ${openUnit.property} · Unit ${openUnit.unit} has been marked as ended by the landlord.`,
-            createdAt: new Date().toISOString(),
-            read: false,
-          });
-          setRentData((current) => ({
-            ...current,
-            notifications: [endingNotification, ...current.notifications],
-            units: current.units.map((unit) =>
-              unit.id === openUnit.id
-                ? {
-                    ...unit,
-                    tenant: null,
-                    phone: "",
-                    email: undefined,
-                    occupants: undefined,
-                    occupation: undefined,
-                    sex: undefined,
-                    paid: false,
-                    daysUntilDue: 0,
-                    leaseEnds: "-",
-                    vacantSince: localDateIso(),
-                  }
-                : unit,
-            ),
-            tenancies: current.tenancies.map((tenancy) =>
-              tenancy.unitId === openUnit.id && tenancy.status !== "Ended"
-                ? { ...tenancy, status: "Ended" }
-                : tenancy,
-            ),
-          }));
-          setTenantActive(false, openUnit.unit);
+        onOpenProfile={() => {
+          if (!openUnit?.tenant) return;
+          let tenancy = openTenancy;
+          if (!tenancy) {
+            tenancy = {
+              id: `legacy-tenancy-${openUnit.id}`,
+              unitId: openUnit.id,
+              tenantName: openUnit.tenant,
+              phone: openUnit.phone,
+              email: openUnit.email ?? "",
+              monthlyRent: openUnit.rent,
+              startDate: "",
+              dueDay: openUnit.dueDay ?? defaultRentDueDay,
+              advanceMonths: 0,
+              depositMonths: 0,
+              advanceAgreedByBoth: false,
+              advanceAgreementNote: "",
+              status: "Active",
+              agreementFile: null,
+              tenantIdType: "",
+              tenantIdNumber: "",
+              copyGivenToTenantAt: null,
+            };
+            const createdAt = new Date().toISOString();
+            setRentData((current) => ({
+              ...current,
+              tenancies: current.tenancies.some((item) => item.unitId === openUnit.id)
+                ? current.tenancies
+                : [tenancy!, ...current.tenancies],
+              auditLog: [
+                {
+                  id: `audit-legacy-tenancy-${openUnit.id}`,
+                  unitId: openUnit.id,
+                  actor: authService.getSession()?.userId ?? "demo-landlord",
+                  createdAt,
+                  action: "Tenant profile opened",
+                  changes:
+                    "Created a legacy tenancy record from the existing unit details; move-in date and national ID were not recorded.",
+                },
+                ...current.auditLog,
+              ],
+            }));
+          }
+          setProfileTenancyId(tenancy.id);
+          setView("tenant-profile");
           setOpenUnitId(null);
-          toast.success("Tenancy ended", {
-            description: `Unit ${openUnit.unit} is now vacant. Payment history has been kept.`,
-          });
         }}
         onEvictionNotice={() => {
           if (!openUnit) return;
@@ -1284,8 +2612,161 @@ function LandlordDashboard() {
         defaultRentDueDay={defaultRentDueDay}
         onCreate={createMoveIn}
       />
+      <TenantImportWizard
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        units={units}
+        tenancies={rentData.tenancies}
+        batches={rentData.tenantImportBatches}
+        onImport={importTenantRows}
+        onUndo={undoTenantImport}
+        onSendInvites={sendTenantInvites}
+        onToggleOptOut={(batchId, tenancyId, optedOut) => {
+          setRentData((current) => ({
+            ...current,
+            tenancies: current.tenancies.map((tenancy) =>
+              tenancy.id === tenancyId ? { ...tenancy, inviteOptOut: optedOut } : tenancy,
+            ),
+            tenantImportBatches: current.tenantImportBatches.map((batch) =>
+              batch.id === batchId
+                ? {
+                    ...batch,
+                    invites: batch.invites.map((invite) =>
+                      invite.tenancyId === tenancyId
+                        ? {
+                            ...invite,
+                            status: optedOut ? "opted-out" : "not-sent",
+                            queuedUntil: undefined,
+                          }
+                        : invite,
+                    ),
+                  }
+                : batch,
+            ),
+          }));
+        }}
+      />
     </DashShell>
   );
+}
+
+function completeTenantTermination(
+  state: RentDemoState,
+  termination: TenantTermination,
+  actor: string,
+): RentDemoState {
+  const unit = state.units.find((item) => item.id === termination.unitId);
+  const tenancy = state.tenancies.find((item) => item.id === termination.tenancyId);
+  if (!unit || !tenancy) {
+    throw new Error("The unit or tenancy for this termination could not be found.");
+  }
+  if (
+    state.terminations.some((item) => item.id === termination.id && item.status === "completed")
+  ) {
+    return state;
+  }
+
+  let refundRemaining = termination.refundDue;
+  let refundReceiptReference: string | null = null;
+  const now = new Date().toISOString();
+  const deductions = termination.lineItems
+    .filter((item) => item.amount > 0)
+    .map((item) => ({ description: item.description || item.category, amount: item.amount }));
+  const depositLedger = state.depositLedger.map((entry) => {
+    if (
+      entry.tenancyId !== termination.tenancyId ||
+      (entry.status !== "Held" && entry.status !== "Partly refunded")
+    ) {
+      return entry;
+    }
+    const refundAmount = Math.min(entry.amount, refundRemaining);
+    refundRemaining -= refundAmount;
+    const updated = {
+      ...entry,
+      status: refundAmount >= entry.amount ? ("Refunded" as const) : ("Partly refunded" as const),
+      deductions,
+      arrearsAtRefund: termination.amountOwed,
+      refundAmount,
+      refundRequestedAt: entry.refundRequestedAt ?? now,
+      resolvedAt: now,
+    };
+    if (refundAmount > 0 && !refundReceiptReference) {
+      refundReceiptReference = issueDepositReceipt(updated, unit.property).receipt.receiptNumber;
+    }
+    return updated;
+  });
+  const completedTermination: TenantTermination = {
+    ...termination,
+    status: "completed",
+    refundReceiptReference,
+    completionNoticeSentAt: now,
+  };
+  const notification = createNotification({
+    id: `tenancy-final-statement:${termination.id}`,
+    audience: "tenant",
+    eventType: "tenancy-ending",
+    unitId: unit.id,
+    unit: unit.unit,
+    kind: "update",
+    title: "Final tenancy statement",
+    message: `Your tenancy at ${unit.property} · Unit ${unit.unit} has ended. Final statement ${termination.statementReference}: ${formatUGX(termination.totalCharges)} in charges, ${formatUGX(termination.refundDue)} refund due, and ${formatUGX(termination.amountOwed)} owed. You may review and dispute individual line items in your tenant account.`,
+    createdAt: now,
+    read: false,
+  });
+  return {
+    ...state,
+    units: state.units.map((item) =>
+      item.id === unit.id
+        ? {
+            ...item,
+            tenant: null,
+            phone: "",
+            email: undefined,
+            occupants: undefined,
+            occupation: undefined,
+            sex: undefined,
+            paid: false,
+            daysUntilDue: 0,
+            leaseEnds: "-",
+            vacantSince: localDateIso(),
+          }
+        : item,
+    ),
+    tenancies: state.tenancies.map((item) =>
+      item.id === tenancy.id
+        ? {
+            ...item,
+            status: "Ended",
+            accessCode: undefined,
+            accessCodeExpiresAt: undefined,
+          }
+        : item,
+    ),
+    depositLedger,
+    terminations: state.terminations.some((item) => item.id === termination.id)
+      ? state.terminations.map((item) => (item.id === termination.id ? completedTermination : item))
+      : [completedTermination, ...state.terminations],
+    notifications: [notification, ...state.notifications],
+    auditLog: [
+      {
+        id: `audit-termination-complete-${termination.id}`,
+        unitId: unit.id,
+        actor,
+        createdAt: now,
+        action: "Tenancy termination completed",
+        changes: JSON.stringify({
+          terminationId: termination.id,
+          moveOutDate: termination.moveOutDate,
+          statementReference: termination.statementReference,
+          refundReceiptReference,
+          totalCharges: termination.totalCharges,
+          refundDue: termination.refundDue,
+          amountOwed: termination.amountOwed,
+        }),
+      },
+      ...state.auditLog,
+    ],
+  };
 }
 
 function ComingSoonView({ title, description }: { title: string; description: string }) {
@@ -1296,6 +2777,21 @@ function ComingSoonView({ title, description }: { title: string; description: st
       <p className="mt-3 max-w-xl text-muted-foreground">{description}</p>
     </section>
   );
+}
+
+function formatLedgerDate(dateIso: string) {
+  const date = new Date(`${dateIso}T00:00:00`);
+  return new Intl.DateTimeFormat("en-UG", { day: "numeric", month: "short" }).format(date);
+}
+
+function nextKampalaInviteTime(now: Date) {
+  let nextSend = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 4, 0, 0),
+  );
+  if (nextSend.getTime() <= now.getTime()) {
+    nextSend = new Date(nextSend.getTime() + 24 * 60 * 60 * 1000);
+  }
+  return nextSend.toISOString();
 }
 
 function issueMoveInReceipts(

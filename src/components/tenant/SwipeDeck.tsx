@@ -1,8 +1,9 @@
-import { Bed, Eye, Heart, MapPin, RotateCcw, X } from "lucide-react";
+import { BadgeCheck, Bed, CircleAlert, Eye, Heart, MapPin, RotateCcw, X } from "lucide-react";
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { formatUGX } from "@/lib/rent";
+import { dataSource } from "@/lib/data-source";
 import type { Listing } from "@/lib/sample-data";
 import { cn } from "@/lib/utils";
 
@@ -80,6 +81,7 @@ function SwipeCard({
   const noOpacity = useTransform(x, [-SWIPE_DISTANCE, -20], [1, 0]);
   const [exitX, setExitX] = useState(0);
   const isTop = depth === 0;
+  const landlord = dataSource.landlords.find((landlordItem) => landlordItem.id === item.landlordId);
 
   const decide = useMemo(
     () => (yes: boolean) => {
@@ -117,6 +119,28 @@ function SwipeCard({
         draggable={false}
         className="h-full w-full select-none object-cover"
       />
+      {landlord && (
+        <span
+          className={`absolute right-4 top-4 inline-flex min-h-9 items-center gap-1.5 rounded-full px-3 text-xs font-semibold shadow ${
+            landlord.verification === "Verified"
+              ? "bg-success-soft text-success-ink"
+              : landlord.verification === "Suspended"
+                ? "bg-destructive-soft text-destructive-ink"
+                : "bg-warning-soft text-warning-ink"
+          }`}
+        >
+          {landlord.verification === "Verified" ? (
+            <BadgeCheck size={15} aria-hidden />
+          ) : (
+            <CircleAlert size={15} aria-hidden />
+          )}
+          {landlord.verification === "Verified"
+            ? "Verified landlord"
+            : landlord.verification === "Suspended"
+              ? "Landlord suspended"
+              : "Verification pending"}
+        </span>
+      )}
       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-primary-deep via-primary-deep/80 to-transparent p-5 pt-24 text-on-deep">
         <p className="flex items-center gap-1.5 text-sm text-on-deep-muted">
           <MapPin className="size-4" aria-hidden /> {item.area}

@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { format, getDaysInMonth, parse } from "date-fns";
 import {
@@ -12,8 +13,8 @@ import {
   Droplets,
   Eye,
   Flame,
-  Hammer,
   Heart,
+  Hammer,
   House,
   Lightbulb,
   MessageCircle,
@@ -41,8 +42,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AppSheet } from "@/components/tenant/AppSheet";
 import { ImageActionCard, ServiceImageBanner } from "@/components/tenant/ImageActionCard";
+import { LandlordReliabilityCard } from "@/components/tenant/LandlordReliabilityCard";
 import { PayFlow, type PaymentResult } from "@/components/tenant/PayFlow";
 import { ReportFlow, type ReportInput } from "@/components/tenant/ReportFlow";
+import { RentScorePanel } from "@/components/tenant/RentScorePanel";
 import { SwipeDeck } from "@/components/tenant/SwipeDeck";
 import { OfflineBanner } from "@/components/shared/OfflineBanner";
 import { CalendarView, type CalendarEvent } from "@/components/shared/CalendarView";
@@ -83,19 +86,41 @@ import {
   type TenantPaymentPreference,
 } from "@/lib/demo-settings";
 import {
+  houseHelpVerificationKeys,
   type DemoHomeServiceProvider,
+  type HouseHelpBooking,
+  type HouseHelpBookingStatus,
+  type HouseHelpVerificationKey,
+  type HouseHelpReview,
   type HomeServiceId,
   type HomeServiceRequest,
   type MonthlyServiceCharge,
 } from "@/lib/home-services";
 import { homeServiceCategories } from "@/lib/home-service-categories";
+import {
+  canRevealHouseHelpPhone,
+  getHouseHelpEntryApproval,
+  isHouseHelpAvailableForDate,
+  isHouseHelpProviderVisible,
+  transitionHouseHelpBooking,
+} from "@/lib/house-help";
 import { readHomeServiceProviders } from "@/lib/home-service-providers";
 import { duration, ease } from "@/lib/motion";
 import { quickActionImages, serviceImageById } from "@/lib/service-images";
 import { issueTenantRentReceipt } from "@/lib/receipt-helpers";
+import { authService } from "@/lib/auth/auth-service";
+import { printPdf } from "@/lib/documents";
+import { getReceiptBundle } from "@/lib/receipt-branding";
+import {
+  buildRentScoreHistoryFromLedger,
+  computeRentScore,
+  type RentScoreSnapshot,
+} from "@/lib/rent-score";
+import type { RentScoreHistory, RentScoreResult } from "@/lib/rent-score";
 import { dataSource } from "@/lib/data-source";
 import type {
   LandlordPaymentDetails,
+  Landlord,
   LedgerEntry,
   Listing,
   Complaint,
@@ -103,7 +128,7 @@ import type {
   TenantNotification,
   Unit,
 } from "@/lib/sample-data";
-import type { DepositLedgerEntry } from "@/lib/tenancy";
+import type { DepositLedgerEntry, TenantTermination } from "@/lib/tenancy";
 import {
   readTenantActive,
   readTenantMoveInChecklist,
@@ -165,19 +190,51 @@ const serviceIconById: Record<HomeServiceId, LucideIcon> = {
   security: Shield,
   "pest-control": Bug,
   movers: Truck,
+  "house-help": Heart,
+};
+const weekdayNames: Record<number, string> = {
+  0: "Sunday",
+  1: "Monday",
+  2: "Tuesday",
+  3: "Wednesday",
+  4: "Thursday",
+  5: "Friday",
+  6: "Saturday",
 };
 
 // Simulates the first network request so the loading state is visible.
-async function fetchTenantHome() {
+async function fetchTenantHome(profile: typeof dataSource.tenantProfile) {
   await new Promise((r) => setTimeout(r, 1100));
-  return { profile: dataSource.tenantProfile };
+  return { profile };
 }
 
 export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void }) {
   const reduceMotion = useReducedMotion();
-  const tenantProfile = dataSource.tenantProfile;
-  const tenantUnitLabel = tenantProfile.unit.replace("Unit ", "");
   const { data: rentData, setData: setRentData, loaded: rentDataLoaded } = useRentDemoData();
+  const session = authService.getSession();
+  const linkedInvite = session?.role === "tenant" ? session.linkedInvite : undefined;
+  const linkedTenancy =
+    rentData.tenancies.find((tenancy) => tenancy.id === linkedInvite?.tenancyId) ?? null;
+  const linkedUnit = linkedTenancy
+    ? (rentData.units.find((unit) => unit.id === linkedTenancy.unitId) ?? null)
+    : null;
+  const tenantProfile =
+    linkedTenancy && linkedUnit
+      ? {
+          ...dataSource.tenantProfile,
+          name: linkedTenancy.tenantName,
+          firstName: linkedTenancy.tenantName.split(/\s+/)[0] ?? linkedTenancy.tenantName,
+          unit: `Unit ${linkedUnit.unit}`,
+          property: linkedUnit.property,
+          rent: linkedTenancy.monthlyRent,
+          dueDay: linkedTenancy.dueDay,
+          phone: linkedTenancy.phone,
+        }
+      : dataSource.tenantProfile;
+  const tenantUnitLabel = tenantProfile.unit.replace("Unit ", "");
+  const finalTermination = linkedTenancy
+    ? (rentData.terminations.find((item) => item.tenancyId === linkedTenancy.id) ?? null)
+    : null;
   const [serviceProviders, setServiceProviders] = useState(
     () => dataSource.demoHomeServiceProviders,
   );
@@ -204,6 +261,43 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
       ) ?? null,
     [rentData.units, tenantProfile.property, tenantUnitLabel],
   );
+  const tenantLandlord =
+    dataSource.landlords.find((landlord) => landlord.name === tenantProfile.landlord) ?? null;
+  useEffect(() => {
+    if (!rentDataLoaded || !linkedTenancy || !linkedInvite || linkedTenancy.accessCodeLinkedAt)
+      return;
+    const linkedAt = new Date().toISOString();
+    setRentData((current) => ({
+      ...current,
+      tenancies: current.tenancies.map((tenancy) =>
+        tenancy.id === linkedTenancy.id
+          ? { ...tenancy, accessCodeLinkedAt: linkedAt, inviteStatus: "Joined" }
+          : tenancy,
+      ),
+      auditLog: [
+        {
+          id: `audit-tenant-linked-${linkedTenancy.id}`,
+          unitId: linkedTenancy.unitId,
+          actor: linkedTenancy.tenantName,
+          createdAt: linkedAt,
+          action: "Tenant linked access code",
+          changes: `${linkedTenancy.tenantName} linked to Unit ${linkedUnit?.unit ?? ""}.`,
+        },
+        ...current.auditLog,
+      ],
+    }));
+  }, [linkedInvite, linkedTenancy, linkedUnit?.unit, rentDataLoaded, setRentData]);
+  useEffect(() => {
+    if (!rentDataLoaded || !finalTermination || finalTermination.statementViewedAt) return;
+    setRentData((current) => ({
+      ...current,
+      terminations: current.terminations.map((termination) =>
+        termination.id === finalTermination.id
+          ? { ...termination, statementViewedAt: new Date().toISOString() }
+          : termination,
+      ),
+    }));
+  }, [finalTermination, rentDataLoaded, setRentData]);
   const tenantServiceSettings = rentData.propertyHomeServiceSettings.find(
     (settings) => settings.property === tenantProfile.property,
   );
@@ -220,6 +314,20 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
         request.property === tenantProfile.property,
     )
     .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+  const tenantHouseHelpBookings = rentData.houseHelpBookings
+    .filter(
+      (booking) =>
+        booking.unitId === tenantUnit?.id &&
+        booking.tenantPhone === tenantUnit?.phone &&
+        booking.property === tenantProfile.property,
+    )
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  const tenantHouseHelpReviews = rentData.houseHelpReviews.filter(
+    (review) => review.tenantPhone === tenantUnit?.phone,
+  );
+  const blockedHouseHelpProviderIds = rentData.houseHelpProviderBlocks
+    .filter((block) => block.tenantPhone === tenantUnit?.phone)
+    .map((block) => block.providerId);
   const period = currentRentPeriod();
   const nextRentPeriod = tenantUnit
     ? getNextUncoveredRentPeriod(tenantUnit, rentData.ledger, period)
@@ -254,6 +362,262 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
         new Date(b.receivedAt ?? b.date).getTime() - new Date(a.receivedAt ?? a.date).getTime(),
     );
   }, [rentData.ledger, tenantProfile.name, tenantUnit?.id]);
+  const scoreTenancyId = linkedTenancy?.id ?? `demo-tenant:${tenantUnit?.id ?? tenantUnitLabel}`;
+  const scoreDisputes = rentData.rentScoreDisputes.filter(
+    (dispute) => dispute.tenancyId === scoreTenancyId,
+  );
+  const rentScoreHistory = useMemo(() => {
+    if (!tenantUnit) {
+      return {
+        payments: [],
+        monthsOfHistory: 0,
+        complaints: [],
+        tenancyCompletedCleanly: null,
+        asOfDate: localDateIso(),
+      } satisfies RentScoreHistory;
+    }
+    const scoreLedger: LedgerEntry[] = payments.flatMap((payment) => {
+      if (
+        !payment.rentPeriod ||
+        !payment.receivedAt ||
+        payment.status === "Failed" ||
+        payment.status === "Pending"
+      )
+        return [];
+      return [
+        {
+          id: payment.id,
+          date: payment.date,
+          receivedAt: payment.receivedAt,
+          tenant: tenantProfile.name,
+          unitId: tenantUnit.id,
+          unit: tenantUnit.unit,
+          amount: payment.amount,
+          method: payment.method,
+          reference: payment.reference,
+          status: "Confirmed",
+          rentPeriod: payment.rentPeriod,
+          monthsCovered: payment.monthsCovered ?? 1,
+        },
+      ];
+    });
+    const earliestPeriod = scoreLedger
+      .map((entry) => entry.rentPeriod)
+      .sort()
+      .at(0);
+    const startDate = linkedTenancy?.startDate ?? `${earliestPeriod ?? currentRentPeriod()}-01`;
+    const cleanTermination =
+      finalTermination?.status === "completed"
+        ? finalTermination.amountOwed === 0 && finalTermination.disputes.length === 0
+        : null;
+    return buildRentScoreHistoryFromLedger({
+      ledger: scoreLedger,
+      unitId: tenantUnit.id,
+      tenantName: tenantProfile.name,
+      monthlyRent: linkedTenancy?.monthlyRent ?? tenantUnit.rent,
+      dueDay: linkedTenancy?.dueDay ?? tenantUnit.dueDay ?? tenantProfile.dueDay,
+      startDate,
+      asOfDate: localDateIso(),
+      disputedPeriods: scoreDisputes
+        .filter((dispute) => dispute.status === "pending" || dispute.status === "upheld")
+        .map((dispute) => dispute.recordId),
+      complaints: [],
+      tenancyCompletedCleanly: cleanTermination,
+    });
+  }, [
+    finalTermination,
+    linkedTenancy,
+    payments,
+    scoreDisputes,
+    tenantProfile.dueDay,
+    tenantProfile.name,
+    tenantUnit,
+  ]);
+  const rentScore = useMemo(() => computeRentScore(rentScoreHistory), [rentScoreHistory]);
+  const rentScoreConsents = rentData.rentScoreConsents.filter(
+    (consent) => consent.tenancyId === scoreTenancyId,
+  );
+  const rentScoreViews = rentData.rentScoreViews
+    .filter((view) => view.tenancyId === scoreTenancyId)
+    .sort((a, b) => b.viewedAt.localeCompare(a.viewedAt));
+  const recordRentScoreDispute = (recordId: string, recordLabel: string, reason: string) => {
+    if (!tenantUnit) {
+      toast.error("This rent record cannot be disputed until your unit is linked.");
+      return;
+    }
+    const now = new Date().toISOString();
+    const disputeId = `rent-score-dispute-${crypto.randomUUID()}`;
+    const dispute = {
+      id: disputeId,
+      tenancyId: scoreTenancyId,
+      unitId: tenantUnit.id,
+      tenantName: tenantProfile.name,
+      recordId,
+      recordLabel,
+      reason,
+      createdAt: now,
+      status: "pending" as const,
+      resolvedAt: null,
+      resolvedBy: null,
+    };
+    const disputedScore = computeRentScore({
+      ...rentScoreHistory,
+      payments: rentScoreHistory.payments.map((payment) =>
+        payment.id === recordId ? { ...payment, disputed: true } : payment,
+      ),
+    });
+    const scoreSnapshot: RentScoreSnapshot = {
+      score: disputedScore.score,
+      band: disputedScore.band,
+      reasons: disputedScore.reasons,
+      monthsOfHistory: disputedScore.metrics.monthsOfHistory,
+      onTimeRate: disputedScore.metrics.onTimeRate,
+    };
+    setRentData((current) => {
+      if (
+        current.rentScoreDisputes.some(
+          (existing) =>
+            existing.tenancyId === scoreTenancyId &&
+            existing.recordId === recordId &&
+            existing.status === "pending",
+        )
+      )
+        return current;
+      return {
+        ...current,
+        rentScoreDisputes: [dispute, ...current.rentScoreDisputes],
+        rentScoreApplications: current.rentScoreApplications.map((application) =>
+          application.tenancyId === scoreTenancyId && application.scoreSnapshot
+            ? { ...application, scoreSnapshot }
+            : application,
+        ),
+        auditLog: [
+          {
+            id: `audit-${disputeId}`,
+            unitId: tenantUnit.id,
+            actor: tenantProfile.name,
+            createdAt: now,
+            action: "Tenant disputed a Rent Score record",
+            changes: `${recordLabel}: ${reason}`,
+          },
+          ...current.auditLog,
+        ],
+      };
+    });
+    toast.success("Record sent for admin review and temporarily excluded from your score.");
+  };
+  const revokeRentScoreConsent = (consentId: string) => {
+    const now = new Date().toISOString();
+    setRentData((current) => ({
+      ...current,
+      rentScoreConsents: current.rentScoreConsents.map((consent) =>
+        consent.id === consentId ? { ...consent, revokedAt: now } : consent,
+      ),
+      auditLog: tenantUnit
+        ? [
+            {
+              id: `audit-rent-score-revoke-${consentId}`,
+              unitId: tenantUnit.id,
+              actor: tenantProfile.name,
+              createdAt: now,
+              action: "Tenant revoked Rent Score sharing consent",
+              changes: `Consent ${consentId} was revoked.`,
+            },
+            ...current.auditLog,
+          ]
+        : current.auditLog,
+    }));
+    toast.success("Rent Score access revoked.");
+  };
+  const requestListingViewing = (listing: Listing, consentToShare: boolean) => {
+    const landlord = dataSource.landlords.find((item) => item.id === listing.landlordId);
+    if (!landlord) {
+      toast.error("This listing's landlord could not be verified.");
+      return;
+    }
+    const applicationId = `rent-application-${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    const application = {
+      id: applicationId,
+      listingId: listing.id,
+      tenancyId: scoreTenancyId,
+      unitId: tenantUnit?.id ?? null,
+      tenantName: tenantProfile.name,
+      tenantPhone: tenantProfile.phone,
+      landlordId: landlord.id,
+      landlordName: landlord.name,
+      createdAt,
+      ...(consentToShare
+        ? {
+            scoreSnapshot: {
+              score: rentScore.score,
+              band: rentScore.band,
+              reasons: rentScore.reasons,
+              monthsOfHistory: rentScore.metrics.monthsOfHistory,
+              onTimeRate: rentScore.metrics.onTimeRate,
+            },
+          }
+        : {}),
+    };
+    setRentData((current) => {
+      const existingApplication = current.rentScoreApplications.find(
+        (existing) =>
+          existing.listingId === listing.id &&
+          existing.tenancyId === scoreTenancyId &&
+          existing.landlordId === landlord.id,
+      );
+      const currentConsent = current.rentScoreConsents.find(
+        (consent) =>
+          consent.tenancyId === scoreTenancyId &&
+          consent.landlordId === landlord.id &&
+          !consent.revokedAt,
+      );
+      const nextApplications = existingApplication
+        ? current.rentScoreApplications.map((existing) =>
+            existing.id === existingApplication.id
+              ? {
+                  ...existing,
+                  ...(consentToShare
+                    ? {
+                        scoreSnapshot: {
+                          score: rentScore.score,
+                          band: rentScore.band,
+                          reasons: rentScore.reasons,
+                          monthsOfHistory: rentScore.metrics.monthsOfHistory,
+                          onTimeRate: rentScore.metrics.onTimeRate,
+                        },
+                      }
+                    : {}),
+                }
+              : existing,
+          )
+        : [application, ...current.rentScoreApplications];
+      return {
+        ...current,
+        rentScoreApplications: nextApplications,
+        rentScoreConsents:
+          consentToShare && !currentConsent
+            ? [
+                {
+                  id: `rent-score-consent-${crypto.randomUUID()}`,
+                  tenancyId: scoreTenancyId,
+                  landlordId: landlord.id,
+                  applicationId: existingApplication?.id ?? applicationId,
+                  consentedAt: createdAt,
+                  revokedAt: null,
+                },
+                ...current.rentScoreConsents,
+              ]
+            : current.rentScoreConsents,
+      };
+    });
+    onTaskDone?.("home");
+    toast.success("Viewing requested", {
+      description: consentToShare
+        ? `Your score summary was shared with ${landlord.name}.`
+        : `The application was sent to ${landlord.name}; your Rent Score stays private.`,
+    });
+  };
   const notifications = rentData.notifications
     .filter(
       (notification) =>
@@ -318,7 +682,11 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
 
   useEffect(() => {
     try {
-      setActiveTenant(readTenantActive());
+      setActiveTenant(
+        linkedTenancy
+          ? linkedTenancy.status !== "Ended" && finalTermination?.status !== "completed"
+          : readTenantActive(),
+      );
       const tenantUnit = tenantProfile.unit.replace("Unit ", "");
       setNotices(
         readTenantNotices().filter(
@@ -332,7 +700,14 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
       console.error("Could not load tenant demo updates.", error);
       toast.error("Some tenant updates could not be loaded.");
     }
-  }, [tenantProfile.name, tenantProfile.property, tenantProfile.unit]);
+  }, [
+    finalTermination?.status,
+    linkedTenancy,
+    linkedTenancy?.status,
+    tenantProfile.name,
+    tenantProfile.property,
+    tenantProfile.unit,
+  ]);
 
   useEffect(() => {
     if (!rentDataLoaded || !tenantUnit) return;
@@ -670,6 +1045,209 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
     [serviceProviders, setRentData, tenantProfile.name, tenantProfile.property, tenantUnit],
   );
 
+  const requestHouseHelpBooking = useCallback(
+    (input: {
+      providerId: string;
+      scheduledDate: string;
+      recurringWeekly: boolean;
+      tasks: string;
+      agreedRatePerDay: number;
+    }) => {
+      const provider = serviceProviders.find((item) => item.id === input.providerId);
+      const profile = provider?.houseHelpProfile;
+      const currentDay = localDateIso(new Date());
+      if (!provider || !profile || !isHouseHelpProviderVisible(provider) || !tenantUnit) {
+        toast.error("This house-help profile is no longer available.");
+        return false;
+      }
+      if (blockedHouseHelpProviderIds.includes(provider.id)) {
+        toast.error("You blocked this provider. Unblock them to request a booking.");
+        return false;
+      }
+      if (
+        input.scheduledDate < currentDay ||
+        !isHouseHelpAvailableForDate(profile, input.scheduledDate)
+      ) {
+        toast.error("Choose a date in the provider's availability calendar.");
+        return false;
+      }
+      if (
+        !Number.isSafeInteger(input.agreedRatePerDay) ||
+        input.agreedRatePerDay < provider.minimumPrice ||
+        input.agreedRatePerDay > provider.maximumPrice
+      ) {
+        toast.error("Choose an agreed rate within the provider's daily range.");
+        return false;
+      }
+      if (!input.tasks.trim()) {
+        toast.error("Describe the tasks before requesting a booking.");
+        return false;
+      }
+      const now = new Date().toISOString();
+      const booking: HouseHelpBooking = {
+        id: `house-help-booking-${crypto.randomUUID()}`,
+        providerId: provider.id,
+        providerName: provider.name,
+        tenant: tenantProfile.name,
+        tenantPhone: tenantUnit.phone,
+        property: tenantProfile.property,
+        unitId: tenantUnit.id,
+        unit: tenantUnit.unit,
+        scheduledDate: input.scheduledDate,
+        recurringWeekly: input.recurringWeekly,
+        tasks: input.tasks.trim(),
+        agreedRatePerDay: input.agreedRatePerDay,
+        status: "Requested",
+        entryApproval: getHouseHelpEntryApproval(
+          tenantServiceSettings?.requireHouseHelpEntryApproval ?? false,
+          tenantServiceSettings?.approvedHouseHelpProviderIds ?? [],
+          provider.id,
+        ),
+        timeline: [
+          {
+            status: "Requested",
+            actor: "tenant",
+            createdAt: now,
+            note: "Tenant requested a date, tasks and daily rate.",
+          },
+        ],
+        createdAt: now,
+      };
+      setRentData((current) => ({
+        ...current,
+        houseHelpBookings: [booking, ...current.houseHelpBookings],
+      }));
+      toast.success("Booking request sent.", {
+        description: "The provider will accept or decline. No payment is processed in the app.",
+      });
+      return true;
+    },
+    [
+      blockedHouseHelpProviderIds,
+      serviceProviders,
+      setRentData,
+      tenantProfile.name,
+      tenantProfile.property,
+      tenantServiceSettings,
+      tenantUnit,
+    ],
+  );
+
+  const confirmHouseHelpBooking = useCallback(
+    (booking: HouseHelpBooking) => {
+      try {
+        const confirmed = transitionHouseHelpBooking(
+          booking,
+          "Confirmed",
+          "tenant",
+          "Tenant confirmed the agreed date, tasks and rate.",
+        );
+        setRentData((current) => ({
+          ...current,
+          houseHelpBookings: current.houseHelpBookings.map((item) =>
+            item.id === booking.id ? confirmed : item,
+          ),
+        }));
+        toast.success("Booking confirmed.", {
+          description: "A reminder is shown to both sides. No wages are collected in Propatiz.",
+        });
+      } catch (error) {
+        toast.error("Booking could not be confirmed.", {
+          description: error instanceof Error ? error.message : "Refresh and try again.",
+        });
+      }
+    },
+    [setRentData],
+  );
+
+  const reviewHouseHelpBooking = useCallback(
+    (booking: HouseHelpBooking, rating: number, comment: string) => {
+      if (
+        booking.status !== "Completed" ||
+        rentData.houseHelpReviews.some((review) => review.bookingId === booking.id)
+      ) {
+        toast.error("Only completed bookings can be reviewed, once per booking.");
+        return;
+      }
+      const review: HouseHelpReview = {
+        id: `house-help-review-${crypto.randomUUID()}`,
+        bookingId: booking.id,
+        providerId: booking.providerId,
+        tenant: tenantProfile.name,
+        tenantPhone: booking.tenantPhone,
+        rating,
+        comment: comment.trim(),
+        providerReply: "",
+        createdAt: new Date().toISOString(),
+      };
+      setRentData((current) => ({
+        ...current,
+        houseHelpReviews: [review, ...current.houseHelpReviews],
+      }));
+      toast.success("Thank you. Your review was saved.");
+    },
+    [rentData.houseHelpReviews, setRentData, tenantProfile.name],
+  );
+
+  const reportHouseHelpProvider = useCallback(
+    (provider: DemoHomeServiceProvider, bookingId: string, reason: string) => {
+      if (!reason.trim()) {
+        toast.error("Add a short reason for the report.");
+        return;
+      }
+      const report = {
+        id: `house-help-report-${crypto.randomUUID()}`,
+        bookingId,
+        providerId: provider.id,
+        providerName: provider.name,
+        tenant: tenantProfile.name,
+        reason: reason.trim(),
+        createdAt: new Date().toISOString(),
+        status: "pending" as const,
+      };
+      setRentData((current) => ({
+        ...current,
+        houseHelpReports: [report, ...current.houseHelpReports],
+      }));
+      toast.success("Report sent to the Propatiz admin review queue.");
+    },
+    [setRentData, tenantProfile.name],
+  );
+
+  const blockHouseHelpProvider = useCallback(
+    (providerId: string) => {
+      setRentData((current) => ({
+        ...current,
+        houseHelpProviderBlocks: current.houseHelpProviderBlocks.some(
+          (block) => block.providerId === providerId && block.tenantPhone === tenantUnit?.phone,
+        )
+          ? current.houseHelpProviderBlocks
+          : [
+              {
+                providerId,
+                tenantPhone: tenantUnit?.phone ?? "",
+                createdAt: new Date().toISOString(),
+              },
+              ...current.houseHelpProviderBlocks,
+            ],
+      }));
+      toast.success("Provider blocked from your directory.");
+    },
+    [setRentData, tenantUnit?.phone],
+  );
+  const unblockHouseHelpProvider = useCallback(
+    (providerId: string) => {
+      setRentData((current) => ({
+        ...current,
+        houseHelpProviderBlocks: current.houseHelpProviderBlocks.filter(
+          (block) => block.providerId !== providerId || block.tenantPhone !== tenantUnit?.phone,
+        ),
+      }));
+      toast.success("Provider unblocked.");
+    },
+    [setRentData, tenantUnit?.phone],
+  );
+
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-background">
       <OfflineBanner />
@@ -691,7 +1269,21 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
           >
             {tab === "home" && (
               <HomeTab
+                profile={tenantProfile}
+                landlord={tenantLandlord}
                 serviceProviders={serviceProviders}
+                rentScore={rentScore}
+                rentScoreHistory={rentScoreHistory}
+                rentScoreConsents={rentScoreConsents.map((consent) => ({
+                  ...consent,
+                  landlordName:
+                    dataSource.landlords.find((landlord) => landlord.id === consent.landlordId)
+                      ?.name ?? "A landlord",
+                }))}
+                rentScoreViews={rentScoreViews}
+                rentScoreDisputes={scoreDisputes}
+                onRevokeRentScoreConsent={revokeRentScoreConsent}
+                onDisputeRentScoreRecord={recordRentScoreDispute}
                 paid={paid}
                 activeTenant={activeTenant}
                 lastPayment={payments[0]}
@@ -713,6 +1305,52 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
                 monthlyServiceCharge={
                   monthlyServiceCharge?.enabled ? monthlyServiceCharge : undefined
                 }
+                finalTermination={
+                  finalTermination?.status === "completed" ? finalTermination : null
+                }
+                onFinalDispute={(lineItemId, comment) => {
+                  if (!finalTermination || !tenantUnit || !linkedTenancy) return;
+                  const now = new Date().toISOString();
+                  const dispute = {
+                    id: `tenant-dispute-${crypto.randomUUID()}`,
+                    lineItemId,
+                    tenant: linkedTenancy.tenantName,
+                    comment: comment.trim(),
+                    createdAt: now,
+                  };
+                  const landlordNotification = createNotification({
+                    id: `tenant-dispute-notice:${dispute.id}`,
+                    audience: "landlord",
+                    eventType: "tenancy-ending",
+                    unitId: tenantUnit.id,
+                    unit: tenantUnit.unit,
+                    kind: "update",
+                    title: "Final statement item disputed",
+                    message: `${linkedTenancy.tenantName} disputed a final statement item for ${tenantUnit.property} · Unit ${tenantUnit.unit}: ${comment.trim()}`,
+                    createdAt: now,
+                    read: false,
+                  });
+                  setRentData((current) => ({
+                    ...current,
+                    terminations: current.terminations.map((item) =>
+                      item.id === finalTermination.id
+                        ? { ...item, disputes: [...item.disputes, dispute] }
+                        : item,
+                    ),
+                    notifications: [landlordNotification, ...current.notifications],
+                    auditLog: [
+                      {
+                        id: `audit-${dispute.id}`,
+                        unitId: tenantUnit.id,
+                        actor: linkedTenancy.tenantName,
+                        createdAt: now,
+                        action: "Tenant disputed final-statement item",
+                        changes: comment.trim(),
+                      },
+                      ...current.auditLog,
+                    ],
+                  }));
+                }}
               />
             )}
             {tab === "payments" && (
@@ -733,7 +1371,7 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
                 onReport={() => setSheet("report")}
               />
             )}
-            {tab === "homes" && <HomesTab onInterested={() => onTaskDone?.("home")} />}
+            {tab === "homes" && <HomesTab onRequestViewing={requestListingViewing} />}
             {tab === "notifications" && (
               <NotificationsTab
                 notifications={notifications}
@@ -770,6 +1408,15 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
                 providers={serviceProviders}
                 serviceRequests={tenantServiceRequests}
                 preferredProviderIds={tenantServiceSettings?.preferredProviderIds ?? []}
+                houseHelpBookings={tenantHouseHelpBookings}
+                houseHelpReviews={rentData.houseHelpReviews}
+                blockedHouseHelpProviderIds={blockedHouseHelpProviderIds}
+                onBookHouseHelp={requestHouseHelpBooking}
+                onConfirmHouseHelpBooking={confirmHouseHelpBooking}
+                onReviewHouseHelpBooking={reviewHouseHelpBooking}
+                onReportHouseHelpProvider={reportHouseHelpProvider}
+                onBlockHouseHelpProvider={blockHouseHelpProvider}
+                onUnblockHouseHelpProvider={unblockHouseHelpProvider}
                 onRequestQuote={requestHomeService}
                 onContactProvider={(providerName, channel) =>
                   toast.info(`${channel} is demo-only`, {
@@ -962,7 +1609,16 @@ export function TenantApp({ onTaskDone }: { onTaskDone?: (t: TenantTask) => void
 /* --------------------------------- Home tab -------------------------------- */
 
 function HomeTab({
+  profile,
+  landlord,
   serviceProviders,
+  rentScore,
+  rentScoreHistory,
+  rentScoreConsents,
+  rentScoreViews,
+  rentScoreDisputes,
+  onRevokeRentScoreConsent,
+  onDisputeRentScoreRecord,
   paid,
   activeTenant,
   lastPayment,
@@ -982,8 +1638,28 @@ function HomeTab({
   onOpenNotifications,
   onOpenServices,
   monthlyServiceCharge,
+  finalTermination,
+  onFinalDispute,
 }: {
+  profile: typeof dataSource.tenantProfile;
+  landlord: Landlord | null;
   serviceProviders: DemoHomeServiceProvider[];
+  rentScore: RentScoreResult;
+  rentScoreHistory: RentScoreHistory;
+  rentScoreConsents: Array<{
+    id: string;
+    landlordName: string;
+    consentedAt: string;
+    revokedAt: string | null;
+  }>;
+  rentScoreViews: Array<{ landlordName: string; viewedAt: string }>;
+  rentScoreDisputes: Array<{
+    recordId: string;
+    status: "pending" | "upheld" | "rejected";
+    reason: string;
+  }>;
+  onRevokeRentScoreConsent: (consentId: string) => void;
+  onDisputeRentScoreRecord: (recordId: string, recordLabel: string, reason: string) => void;
   paid: boolean;
   activeTenant: boolean;
   lastPayment?: Payment | undefined;
@@ -1003,11 +1679,13 @@ function HomeTab({
   onOpenNotifications: () => void;
   onOpenServices: () => void;
   monthlyServiceCharge: MonthlyServiceCharge | undefined;
+  finalTermination: TenantTermination | null;
+  onFinalDispute: (lineItemId: string, comment: string) => void;
 }) {
-  const tenantProfile = dataSource.tenantProfile;
+  const tenantProfile = profile;
   const { data, isPending } = useQuery({
-    queryKey: ["tenant-home"],
-    queryFn: fetchTenantHome,
+    queryKey: ["tenant-home", tenantProfile.name, tenantProfile.property, tenantProfile.unit],
+    queryFn: () => fetchTenantHome(tenantProfile),
     staleTime: Infinity,
   });
   const serviceScrollerRef = useRef<HTMLDivElement>(null);
@@ -1065,6 +1743,22 @@ function HomeTab({
           )}
         </button>
       </motion.header>
+
+      {finalTermination && (
+        <TenantFinalStatement termination={finalTermination} onDispute={onFinalDispute} />
+      )}
+
+      <RentScorePanel
+        tenantName={tenantProfile.name}
+        result={rentScore}
+        history={rentScoreHistory}
+        consents={rentScoreConsents}
+        views={rentScoreViews}
+        disputes={rentScoreDisputes}
+        onRevokeConsent={onRevokeRentScoreConsent}
+        onDispute={onDisputeRentScoreRecord}
+      />
+      {landlord && <LandlordReliabilityCard landlord={landlord} compact />}
 
       {!activeTenant ? (
         <motion.section {...stagger(1)} className="surface space-y-4 p-5">
@@ -1310,17 +2004,65 @@ const serviceRequestStatusIcon: Record<HomeServiceRequest["status"], LucideIcon>
   Confirmed: BadgeCheck,
   Done: CircleCheck,
 };
+const houseHelpBookingStatusClass: Record<HouseHelpBookingStatus, string> = {
+  Requested: "bg-warning-soft text-warning-ink",
+  Accepted: "bg-primary-soft text-primary-deep",
+  Confirmed: "bg-success-soft text-success-ink",
+  Declined: "bg-destructive/10 text-destructive",
+  Completed: "bg-success-soft text-success-ink",
+};
+const houseHelpStatusIcon: Record<HouseHelpBookingStatus, LucideIcon> = {
+  Requested: Clock3,
+  Accepted: BadgeCheck,
+  Confirmed: BadgeCheck,
+  Declined: TriangleAlert,
+  Completed: CircleCheck,
+};
+const houseHelpVerificationLabels: Record<HouseHelpVerificationKey, string> = {
+  idChecked: "ID checked",
+  phoneVerified: "Phone verified",
+  referencesChecked: "References checked",
+  backgroundCheck: "Background check",
+};
 
 function ServicesTab({
   providers,
   serviceRequests,
   preferredProviderIds,
+  houseHelpBookings,
+  houseHelpReviews,
+  blockedHouseHelpProviderIds,
+  onBookHouseHelp,
+  onConfirmHouseHelpBooking,
+  onReviewHouseHelpBooking,
+  onReportHouseHelpProvider,
+  onBlockHouseHelpProvider,
+  onUnblockHouseHelpProvider,
   onRequestQuote,
   onContactProvider,
 }: {
   providers: DemoHomeServiceProvider[];
   serviceRequests: HomeServiceRequest[];
   preferredProviderIds: string[];
+  houseHelpBookings: HouseHelpBooking[];
+  houseHelpReviews: HouseHelpReview[];
+  blockedHouseHelpProviderIds: string[];
+  onBookHouseHelp: (input: {
+    providerId: string;
+    scheduledDate: string;
+    recurringWeekly: boolean;
+    tasks: string;
+    agreedRatePerDay: number;
+  }) => boolean;
+  onConfirmHouseHelpBooking: (booking: HouseHelpBooking) => void;
+  onReviewHouseHelpBooking: (booking: HouseHelpBooking, rating: number, comment: string) => void;
+  onReportHouseHelpProvider: (
+    provider: DemoHomeServiceProvider,
+    bookingId: string,
+    reason: string,
+  ) => void;
+  onBlockHouseHelpProvider: (providerId: string) => void;
+  onUnblockHouseHelpProvider: (providerId: string) => void;
   onRequestQuote: (providerId: string, details: string) => void;
   onContactProvider: (providerName: string, channel: "Call" | "WhatsApp") => void;
 }) {
@@ -1328,13 +2070,50 @@ function ServicesTab({
     null,
   );
   const [requestDetails, setRequestDetails] = useState("");
+  const [requestDate, setRequestDate] = useState("");
+  const [requestRecurring, setRequestRecurring] = useState(false);
+  const [requestRate, setRequestRate] = useState("");
+  const [reportingProvider, setReportingProvider] = useState<{
+    provider: DemoHomeServiceProvider;
+    bookingId: string;
+  } | null>(null);
+  const [reportReason, setReportReason] = useState("");
+  const [reviewDrafts, setReviewDrafts] = useState<
+    Record<string, { rating: string; comment: string }>
+  >({});
 
   function submitRequest(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!requestingProvider || !requestDetails.trim()) return;
-    onRequestQuote(requestingProvider.id, requestDetails.trim());
+    if (requestingProvider.serviceId === "house-help") {
+      const created = onBookHouseHelp({
+        providerId: requestingProvider.id,
+        scheduledDate: requestDate,
+        recurringWeekly: requestRecurring,
+        tasks: requestDetails.trim(),
+        agreedRatePerDay: Number(requestRate),
+      });
+      if (!created) return;
+    } else {
+      onRequestQuote(requestingProvider.id, requestDetails.trim());
+    }
     setRequestingProvider(null);
     setRequestDetails("");
+    setRequestDate("");
+    setRequestRecurring(false);
+    setRequestRate("");
+  }
+
+  function submitReport(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!reportingProvider) return;
+    onReportHouseHelpProvider(
+      reportingProvider.provider,
+      reportingProvider.bookingId,
+      reportReason,
+    );
+    setReportingProvider(null);
+    setReportReason("");
   }
 
   return (
@@ -1346,7 +2125,219 @@ function ServicesTab({
           Compare local providers and request a quote. Prices are indicative and contacts remain
           demo-only.
         </p>
+        <p className="mt-2 rounded-lg bg-secondary p-3 text-xs text-muted-foreground">
+          House-help providers are independent. Propatiz connects parties and does not employ
+          providers or process wages.
+        </p>
+        <Link
+          to="/house-help-provider"
+          className="mt-3 inline-flex min-h-11 items-center rounded-full border border-primary/20 px-4 text-sm font-semibold text-primary-deep"
+        >
+          House-help provider portal
+        </Link>
       </header>
+      {houseHelpBookings.length > 0 && (
+        <section
+          className="surface space-y-3 p-4"
+          aria-labelledby="tenant-house-help-bookings-title"
+        >
+          <div>
+            <h2 id="tenant-house-help-bookings-title" className="font-bold text-primary-deep">
+              Your house-help bookings
+            </h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Review the agreed tasks and rate before confirming. No payment is processed in
+              Propatiz.
+            </p>
+          </div>
+          <ul className="space-y-3">
+            {houseHelpBookings.map((booking) => {
+              const StatusIcon = houseHelpStatusIcon[booking.status];
+              const provider = providers.find((item) => item.id === booking.providerId);
+              const hasReview = houseHelpReviews.some((review) => review.bookingId === booking.id);
+              const reviewDraft = reviewDrafts[booking.id] ?? { rating: "5", comment: "" };
+              return (
+                <li key={booking.id} className="space-y-3 rounded-lg border p-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold">
+                        {booking.providerName} · {booking.scheduledDate}
+                      </p>
+                      <p className="text-sm text-muted-foreground">
+                        {booking.recurringWeekly ? "Weekly recurring" : "One-time"} · Unit{" "}
+                        {booking.unit}
+                      </p>
+                    </div>
+                    <span
+                      className={`inline-flex min-h-8 items-center gap-1.5 rounded-full px-3 text-xs font-bold ${houseHelpBookingStatusClass[booking.status]}`}
+                    >
+                      <StatusIcon className="size-3.5" aria-hidden />
+                      {booking.status}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-secondary p-3 text-sm">
+                    <p>
+                      <strong>Tasks:</strong> {booking.tasks}
+                    </p>
+                    <p className="mt-1">
+                      <strong>Agreed rate:</strong> {formatUGX(booking.agreedRatePerDay)} per day
+                    </p>
+                  </div>
+                  {booking.status === "Accepted" && (
+                    <div className="space-y-2 rounded-lg border border-primary/20 p-3">
+                      <p className="text-sm font-semibold">
+                        The provider accepted. Confirm the date, tasks and rate above to finalize.
+                      </p>
+                      <Button
+                        type="button"
+                        className="min-h-11 w-full"
+                        onClick={() => onConfirmHouseHelpBooking(booking)}
+                      >
+                        Confirm booking at {formatUGX(booking.agreedRatePerDay)} per day
+                      </Button>
+                    </div>
+                  )}
+                  {booking.status === "Confirmed" && (
+                    <>
+                      <p className="rounded-lg bg-primary-soft p-3 text-sm text-primary-deep">
+                        Reminder for you and the provider: {booking.scheduledDate} · {booking.tasks}
+                      </p>
+                      {booking.entryApproval === "pending" && (
+                        <p className="rounded-md bg-warning-soft p-2 text-sm text-warning-ink">
+                          Compound entry approval is pending. The provider should not enter yet.
+                        </p>
+                      )}
+                      {booking.entryApproval === "denied" && (
+                        <p className="rounded-md bg-destructive/10 p-2 text-sm text-destructive">
+                          The landlord did not approve compound entry. Contact your landlord to
+                          resolve this.
+                        </p>
+                      )}
+                    </>
+                  )}
+                  {canRevealHouseHelpPhone(booking) && provider?.houseHelpProfile && (
+                    <p className="text-sm">
+                      Provider phone:{" "}
+                      <a
+                        className="font-semibold text-primary underline"
+                        href={`tel:${provider.houseHelpProfile.phone}`}
+                      >
+                        {provider.houseHelpProfile.phone}
+                      </a>
+                    </p>
+                  )}
+                  <ol className="space-y-1 text-xs text-muted-foreground">
+                    {booking.timeline.map((event, index) => (
+                      <li key={`${booking.id}-timeline-${index}`}>
+                        {event.status} · {event.actor} ·{" "}
+                        {new Date(event.createdAt).toLocaleString("en-UG")}
+                        {event.note && ` · ${event.note}`}
+                      </li>
+                    ))}
+                  </ol>
+                  {booking.status === "Completed" && !hasReview && (
+                    <form
+                      className="space-y-2 border-t pt-3"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        onReviewHouseHelpBooking(
+                          booking,
+                          Number(reviewDraft.rating),
+                          reviewDraft.comment,
+                        );
+                      }}
+                    >
+                      <h3 className="font-semibold">Rate this booking</h3>
+                      <label className="grid gap-1 text-sm">
+                        Rating
+                        <select
+                          className="min-h-11 rounded-md border border-input bg-background px-3"
+                          value={reviewDraft.rating}
+                          onChange={(event) =>
+                            setReviewDrafts((current) => ({
+                              ...current,
+                              [booking.id]: { ...reviewDraft, rating: event.target.value },
+                            }))
+                          }
+                        >
+                          {[5, 4, 3, 2, 1].map((rating) => (
+                            <option key={rating} value={rating}>
+                              {rating} / 5
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <Textarea
+                        aria-label={`Review for ${booking.providerName}`}
+                        value={reviewDraft.comment}
+                        onChange={(event) =>
+                          setReviewDrafts((current) => ({
+                            ...current,
+                            [booking.id]: { ...reviewDraft, comment: event.target.value },
+                          }))
+                        }
+                        maxLength={500}
+                        placeholder="Share a fair, respectful review (optional)."
+                      />
+                      <Button className="min-h-11">Submit review</Button>
+                    </form>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    {provider && (
+                      <>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="min-h-11"
+                          onClick={() => setReportingProvider({ provider, bookingId: booking.id })}
+                        >
+                          Report provider
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="min-h-11"
+                          onClick={() => onBlockHouseHelpProvider(provider.id)}
+                        >
+                          Block provider
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+      {blockedHouseHelpProviderIds.length > 0 && (
+        <section className="surface space-y-3 p-4" aria-labelledby="blocked-house-help-title">
+          <h2 id="blocked-house-help-title" className="font-bold text-primary-deep">
+            Blocked providers
+          </h2>
+          <ul className="space-y-2">
+            {blockedHouseHelpProviderIds.map((providerId) => {
+              const provider = providers.find((item) => item.id === providerId);
+              return (
+                <li
+                  key={providerId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3"
+                >
+                  <span className="text-sm">{provider?.name ?? "House-help provider"}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="min-h-11"
+                    onClick={() => onUnblockHouseHelpProvider(providerId)}
+                  >
+                    Unblock
+                  </Button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
       {serviceRequests.length > 0 && (
         <section className="surface space-y-3 p-4" aria-labelledby="tenant-service-requests-title">
           <div>
@@ -1390,7 +2381,13 @@ function ServicesTab({
         {homeServiceCategories.map((service) => {
           const Icon = serviceIconById[service.id];
           const providersForService = providers
-            .filter((provider) => provider.serviceId === service.id)
+            .filter(
+              (provider) =>
+                provider.serviceId === service.id &&
+                (service.id !== "house-help" ||
+                  (isHouseHelpProviderVisible(provider) &&
+                    !blockedHouseHelpProviderIds.includes(provider.id))),
+            )
             .sort(
               (left, right) =>
                 Number(preferredProviderIds.includes(right.id)) -
@@ -1407,6 +2404,15 @@ function ServicesTab({
               <ul className="grid gap-3">
                 {providersForService.map((provider) => {
                   const preferred = preferredProviderIds.includes(provider.id);
+                  const houseHelpProfile = provider.houseHelpProfile;
+                  const providerReviews = houseHelpReviews.filter(
+                    (review) => review.providerId === provider.id,
+                  );
+                  const averageHouseHelpRating =
+                    providerReviews.length > 0
+                      ? providerReviews.reduce((sum, review) => sum + review.rating, 0) /
+                        providerReviews.length
+                      : null;
                   return (
                     <li key={provider.id} className="alive-card surface min-w-0 space-y-3 p-4">
                       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
@@ -1435,49 +2441,132 @@ function ServicesTab({
                         <span className="text-xs text-muted-foreground">{provider.priceUnit}</span>
                       </div>
                       <p className="text-xs text-muted-foreground">
-                        {provider.ratingCount > 0
-                          ? `Demo rating ${provider.rating.toFixed(1)} / 5 · ${provider.ratingCount} demo ratings`
-                          : "No ratings yet"}
+                        {service.id === "house-help"
+                          ? averageHouseHelpRating === null
+                            ? "No reviews yet"
+                            : `${averageHouseHelpRating.toFixed(1)} / 5 · ${providerReviews.length} tenant review${providerReviews.length === 1 ? "" : "s"}`
+                          : provider.ratingCount > 0
+                            ? `Demo rating ${provider.rating.toFixed(1)} / 5 · ${provider.ratingCount} demo ratings`
+                            : "No ratings yet"}
                       </p>
+                      {service.id === "house-help" && houseHelpProfile && (
+                        <>
+                          <p className="text-sm">
+                            {houseHelpProfile.services.join(" · ")} ·{" "}
+                            {houseHelpProfile.yearsExperience} years experience
+                          </p>
+                          <p className="text-sm text-muted-foreground">
+                            Languages: {houseHelpProfile.languages.join(", ")}
+                          </p>
+                          <p className="text-sm text-muted-foreground">
+                            Available:{" "}
+                            {houseHelpProfile.weeklyAvailability.length
+                              ? houseHelpProfile.weeklyAvailability
+                                  .map((day) => weekdayNames[day])
+                                  .join(", ")
+                              : "See specific dates"}
+                            {houseHelpProfile.availableDates.length > 0 &&
+                              ` · ${houseHelpProfile.availableDates.join(", ")}`}
+                          </p>
+                          <ul
+                            className="flex flex-wrap gap-2"
+                            aria-label="Provider verification badges"
+                          >
+                            {houseHelpVerificationKeys
+                              .filter((key) => houseHelpProfile.verification[key])
+                              .map((key) => (
+                                <li
+                                  key={key}
+                                  className="inline-flex min-h-8 items-center gap-1 rounded-full bg-success-soft px-2.5 text-xs font-semibold text-success-ink"
+                                >
+                                  <BadgeCheck className="size-3.5" aria-hidden />
+                                  {houseHelpVerificationLabels[key]}
+                                </li>
+                              ))}
+                          </ul>
+                          <p className="text-xs text-muted-foreground">
+                            Contact details are shared only after a booking is confirmed.
+                          </p>
+                        </>
+                      )}
                       {preferred && (
                         <p className="text-xs font-semibold text-success-ink">
                           Preferred by your landlord
                         </p>
                       )}
-                      <div className="grid grid-cols-[auto_auto_1fr] gap-2">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          className="min-h-11 min-w-0 gap-1 px-2 text-xs"
-                          onClick={() => onContactProvider(provider.name, "Call")}
-                        >
-                          <Phone className="size-3.5 shrink-0" aria-hidden />
-                          Call
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          className="min-h-11 min-w-0 gap-1 px-2 text-xs"
-                          onClick={() => onContactProvider(provider.name, "WhatsApp")}
-                        >
-                          <MessageCircle className="size-3.5 shrink-0" aria-hidden />
-                          WhatsApp
-                        </Button>
+                      <div
+                        className={
+                          service.id === "house-help"
+                            ? "grid grid-cols-1 gap-2"
+                            : "grid grid-cols-[auto_auto_1fr] gap-2"
+                        }
+                      >
+                        {service.id !== "house-help" && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              className="min-h-11 min-w-0 gap-1 px-2 text-xs"
+                              onClick={() => onContactProvider(provider.name, "Call")}
+                            >
+                              <Phone className="size-3.5 shrink-0" aria-hidden />
+                              Call
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              className="min-h-11 min-w-0 gap-1 px-2 text-xs"
+                              onClick={() => onContactProvider(provider.name, "WhatsApp")}
+                            >
+                              <MessageCircle className="size-3.5 shrink-0" aria-hidden />
+                              WhatsApp
+                            </Button>
+                          </>
+                        )}
                         <Button
                           type="button"
                           className="min-h-11 min-w-0 gap-1 px-2 text-xs"
                           onClick={() => {
                             setRequestingProvider(provider);
                             setRequestDetails("");
+                            setRequestDate("");
+                            setRequestRecurring(false);
+                            setRequestRate(String(provider.minimumPrice));
                           }}
                         >
                           Request service
                         </Button>
                       </div>
+                      {service.id === "house-help" && (
+                        <div className="flex flex-wrap gap-2 border-t pt-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="min-h-11"
+                            onClick={() => setReportingProvider({ provider, bookingId: "" })}
+                          >
+                            Report
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="min-h-11"
+                            onClick={() => onBlockHouseHelpProvider(provider.id)}
+                          >
+                            Block
+                          </Button>
+                        </div>
+                      )}
                     </li>
                   );
                 })}
               </ul>
+              {service.id === "house-help" && providersForService.length === 0 && (
+                <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+                  No consented house-help profiles are listed yet. A provider can create a profile
+                  in the provider portal.
+                </p>
+              )}
             </section>
           );
         })}
@@ -1488,24 +2577,77 @@ function ServicesTab({
           if (!open) {
             setRequestingProvider(null);
             setRequestDetails("");
+            setRequestDate("");
+            setRequestRecurring(false);
+            setRequestRate("");
           }
         }}
       >
         <DialogContent className="max-h-[90dvh] overflow-y-auto">
-          <DialogTitle>Request {requestingProvider?.serviceId.replace(/-/g, " ")}</DialogTitle>
+          <DialogTitle>
+            {requestingProvider?.serviceId === "house-help"
+              ? "Request house-help booking"
+              : `Request ${requestingProvider?.serviceId.replace(/-/g, " ")}`}
+          </DialogTitle>
           <DialogDescription>
-            This sample request will be saved in the demo only. A provider has not been contacted.
+            {requestingProvider?.serviceId === "house-help"
+              ? "Review this request before sending. The provider must accept, then you confirm the agreed plan. No payment is processed."
+              : "This sample request will be saved in the demo only. A provider has not been contacted."}
           </DialogDescription>
           <form onSubmit={submitRequest} className="space-y-4">
+            {requestingProvider?.serviceId === "house-help" && (
+              <>
+                <label className="grid gap-1.5 text-sm font-medium">
+                  Requested date
+                  <Input
+                    type="date"
+                    className="min-h-11"
+                    min={localDateIso(new Date())}
+                    value={requestDate}
+                    onChange={(event) => setRequestDate(event.target.value)}
+                    required
+                  />
+                </label>
+                <label className="flex min-h-11 items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={requestRecurring}
+                    onChange={(event) => setRequestRecurring(event.target.checked)}
+                  />
+                  Repeat weekly
+                </label>
+                <label className="grid gap-1.5 text-sm font-medium">
+                  Agreed rate per day (UGX)
+                  <Input
+                    type="number"
+                    min={requestingProvider.minimumPrice}
+                    max={requestingProvider.maximumPrice}
+                    step="1"
+                    className="min-h-11"
+                    value={requestRate}
+                    onChange={(event) => setRequestRate(event.target.value)}
+                    required
+                  />
+                </label>
+              </>
+            )}
             <div className="space-y-2">
-              <Label htmlFor="tenant-service-request-details">What do you need?</Label>
+              <Label htmlFor="tenant-service-request-details">
+                {requestingProvider?.serviceId === "house-help"
+                  ? "Tasks to be done"
+                  : "What do you need?"}
+              </Label>
               <Textarea
                 id="tenant-service-request-details"
                 value={requestDetails}
                 onChange={(event) => setRequestDetails(event.target.value)}
                 maxLength={500}
                 required
-                placeholder="Describe the job and a convenient time."
+                placeholder={
+                  requestingProvider?.serviceId === "house-help"
+                    ? "List the agreed tasks, such as cleaning, laundry or cooking."
+                    : "Describe the job and a convenient time."
+                }
                 className="min-h-24"
               />
             </div>
@@ -1514,8 +2656,61 @@ function ServicesTab({
                 Provider: {requestingProvider.name} · {requestingProvider.area}
               </p>
             )}
-            <Button type="submit" className="min-h-11 w-full" disabled={!requestDetails.trim()}>
-              Save sample request
+            {requestingProvider?.serviceId === "house-help" && (
+              <div className="rounded-lg border border-primary/20 bg-primary-soft/40 p-3 text-sm">
+                <p className="font-semibold">Booking summary before sending</p>
+                <p>
+                  {requestingProvider.name} · {requestingProvider.area}
+                </p>
+                <p>
+                  {requestDate || "Choose a date"} · {requestRecurring ? "Weekly" : "One-time"}
+                </p>
+                <p>{requestRate ? formatUGX(Number(requestRate)) : "Enter rate"} per day</p>
+                <p>Tasks: {requestDetails.trim() || "Add task details"}</p>
+              </div>
+            )}
+            <Button
+              type="submit"
+              className="min-h-11 w-full"
+              disabled={
+                !requestDetails.trim() ||
+                (requestingProvider?.serviceId === "house-help" &&
+                  (!requestDate || !Number.isSafeInteger(Number(requestRate))))
+              }
+            >
+              {requestingProvider?.serviceId === "house-help"
+                ? "Send booking request"
+                : "Save sample request"}
+            </Button>
+          </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={reportingProvider !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setReportingProvider(null);
+            setReportReason("");
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>Report house-help provider</DialogTitle>
+          <DialogDescription>
+            Reports are sent to the Propatiz admin review queue. Do not include national ID numbers.
+          </DialogDescription>
+          <form onSubmit={submitReport} className="space-y-3">
+            <Textarea
+              aria-label="Reason for report"
+              value={reportReason}
+              onChange={(event) => setReportReason(event.target.value)}
+              maxLength={500}
+              required
+              className="min-h-24"
+              placeholder="Describe the safety or service concern."
+            />
+            <Button className="min-h-11 w-full" disabled={!reportReason.trim()}>
+              Send report
             </Button>
           </form>
         </DialogContent>
@@ -1984,6 +3179,132 @@ function NoticeCard({
   );
 }
 
+function TenantFinalStatement({
+  termination,
+  onDispute,
+}: {
+  termination: TenantTermination;
+  onDispute: (lineItemId: string, comment: string) => void;
+}) {
+  const [comments, setComments] = useState<Record<string, string>>({});
+  return (
+    <section className="surface space-y-4 p-4 sm:p-5">
+      <div>
+        <h2 className="text-lg font-bold">Final tenancy statement</h2>
+        <p className="text-sm text-muted-foreground">
+          Reference {termination.statementReference} · Move-out{" "}
+          {new Intl.DateTimeFormat("en-UG", { dateStyle: "long" }).format(
+            new Date(`${termination.moveOutDate}T00:00:00`),
+          )}
+        </p>
+      </div>
+      {termination.lineItems.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-input p-3 text-sm text-muted-foreground">
+          No charges were recorded.
+        </p>
+      ) : (
+        <ul className="space-y-3">
+          {termination.lineItems.map((item) => (
+            <li key={item.id} className="rounded-lg border border-border p-3">
+              <div className="flex flex-wrap justify-between gap-2">
+                <strong>{item.description || item.category}</strong>
+                <span className="figure font-bold">{formatUGX(item.amount)}</span>
+              </div>
+              {item.note && <p className="mt-1 text-sm text-muted-foreground">{item.note}</p>}
+              {item.photoDataUrl && (
+                <img
+                  src={item.photoDataUrl}
+                  alt={`Evidence for ${item.description}`}
+                  className="mt-2 max-h-40 rounded object-cover"
+                />
+              )}
+              {termination.disputes
+                .filter((dispute) => dispute.lineItemId === item.id)
+                .map((dispute) => (
+                  <p key={dispute.id} className="mt-2 rounded bg-warning-soft p-2 text-sm">
+                    Your dispute: {dispute.comment}
+                  </p>
+                ))}
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                <Input
+                  className="min-h-11"
+                  value={comments[item.id] ?? ""}
+                  onChange={(event) =>
+                    setComments((current) => ({ ...current, [item.id]: event.target.value }))
+                  }
+                  placeholder="Explain why you dispute this item"
+                  aria-label={`Dispute ${item.description}`}
+                />
+                <Button
+                  variant="outline"
+                  className="min-h-11"
+                  disabled={!comments[item.id]?.trim()}
+                  onClick={() => {
+                    onDispute(item.id, comments[item.id]!.trim());
+                    setComments((current) => ({ ...current, [item.id]: "" }));
+                    toast.success("Your dispute was sent to the landlord.");
+                  }}
+                >
+                  Dispute item
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="grid gap-2 sm:grid-cols-3">
+        <OverviewStatementCell label="Deposit held" amount={termination.depositHeld} />
+        <OverviewStatementCell label="Refund due" amount={termination.refundDue} />
+        <OverviewStatementCell label="Amount owed" amount={termination.amountOwed} />
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          variant="outline"
+          className="min-h-11"
+          onClick={() => {
+            try {
+              printPdf("Final tenancy statement", [
+                ["Statement reference", termination.statementReference],
+                ...termination.lineItems.map(
+                  (item) =>
+                    [item.description || item.category, formatUGX(item.amount)] as [string, string],
+                ),
+                ["Deposit held", formatUGX(termination.depositHeld)],
+                ["Refund due", formatUGX(termination.refundDue)],
+                ["Amount owed", formatUGX(termination.amountOwed)],
+              ]);
+            } catch (error) {
+              toast.error("The statement could not be opened.", {
+                description: error instanceof Error ? error.message : "Allow pop-ups and retry.",
+              });
+            }
+          }}
+        >
+          Download statement
+        </Button>
+        {termination.refundReceiptReference && (
+          <ReceiptActions
+            getBundle={() => {
+              const bundle = getReceiptBundle(termination.refundReceiptReference!);
+              if (!bundle) throw new Error("The deposit refund receipt could not be found.");
+              return bundle;
+            }}
+          />
+        )}
+      </div>
+    </section>
+  );
+}
+
+function OverviewStatementCell({ label, amount }: { label: string; amount: number }) {
+  return (
+    <div className="rounded-lg border border-border bg-card p-3">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className="figure mt-1 font-bold">{formatUGX(amount)}</p>
+    </div>
+  );
+}
+
 function HomeSkeleton() {
   return (
     <div className="space-y-6 px-5 pt-6" aria-busy="true" aria-label="Loading your home">
@@ -2444,7 +3765,11 @@ const bedroomOptions = [
   { value: "3", label: "3+ bedrooms", triggerLabel: "3+ beds", min: 3 },
 ];
 
-function HomesTab({ onInterested }: { onInterested: () => void }) {
+function HomesTab({
+  onRequestViewing,
+}: {
+  onRequestViewing: (listing: Listing, consentToShare: boolean) => void;
+}) {
   const listings = dataSource.listings;
   const areas = [...new Set(listings.map((listing) => listing.area))];
   const [area, setArea] = useState("all");
@@ -2454,6 +3779,8 @@ function HomesTab({ onInterested }: { onInterested: () => void }) {
   const [favorites, setFavorites] = useState<{ item: Listing; requested: boolean }[]>([]);
   const [showFavorites, setShowFavorites] = useState(false);
   const [viewingListing, setViewingListing] = useState<Listing | null>(null);
+  const [requestingListing, setRequestingListing] = useState<Listing | null>(null);
+  const [shareRentScore, setShareRentScore] = useState(false);
 
   const selectedBudget = budgets.find((option) => option.value === budget);
   const selectedBedrooms = bedroomOptions.find((option) => option.value === bedrooms);
@@ -2483,17 +3810,21 @@ function HomesTab({ onInterested }: { onInterested: () => void }) {
   };
 
   const requestViewing = (item: Listing) => {
+    setShareRentScore(false);
+    setRequestingListing(item);
+  };
+
+  const confirmViewingRequest = (consentToShare: boolean) => {
+    if (!requestingListing) return;
     setFavorites((current) =>
-      current.some((favorite) => favorite.item.id === item.id)
+      current.some((favorite) => favorite.item.id === requestingListing.id)
         ? current.map((favorite) =>
-            favorite.item.id === item.id ? { ...favorite, requested: true } : favorite,
+            favorite.item.id === requestingListing.id ? { ...favorite, requested: true } : favorite,
           )
-        : [{ item, requested: true }, ...current],
+        : [{ item: requestingListing, requested: true }, ...current],
     );
-    onInterested();
-    toast.success("Viewing requested", {
-      description: `The landlord for ${item.title} in ${item.area} will contact you.`,
-    });
+    onRequestViewing(requestingListing, consentToShare);
+    setRequestingListing(null);
   };
 
   return (
@@ -2586,6 +3917,13 @@ function HomesTab({ onInterested }: { onInterested: () => void }) {
                           </p>
                         </div>
                       </div>
+                      {dataSource.landlords
+                        .filter((landlord) => landlord.id === item.landlordId)
+                        .map((landlord) => (
+                          <div key={landlord.id} className="mt-3">
+                            <LandlordReliabilityCard compact landlord={landlord} />
+                          </div>
+                        ))}
                       <div className="mt-3 grid grid-cols-2 gap-2">
                         <Button
                           size="sm"
@@ -2728,6 +4066,11 @@ function HomesTab({ onInterested }: { onInterested: () => void }) {
                   </li>
                 ))}
               </ul>
+              {dataSource.landlords
+                .filter((landlord) => landlord.id === viewingListing.landlordId)
+                .map((landlord) => (
+                  <LandlordReliabilityCard key={landlord.id} landlord={landlord} />
+                ))}
               <div className="grid grid-cols-2 gap-2">
                 <Button
                   variant="outline"
@@ -2750,6 +4093,62 @@ function HomesTab({ onInterested }: { onInterested: () => void }) {
               </div>
             </>
           )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={requestingListing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRequestingListing(null);
+        }}
+      >
+        <DialogContent className="max-h-[calc(100dvh-2rem)] w-[calc(100%-1rem)] max-w-sm overflow-y-auto rounded-2xl bg-background p-4">
+          <DialogTitle>Request a viewing</DialogTitle>
+          <DialogDescription>
+            Your request is sent to the listing landlord. Rent Score sharing is optional and is off
+            unless you choose it here.
+          </DialogDescription>
+          {requestingListing && (
+            <p className="text-sm font-medium">
+              {requestingListing.title} ·{" "}
+              {dataSource.landlords.find((landlord) => landlord.id === requestingListing.landlordId)
+                ?.name ?? "Landlord"}
+            </p>
+          )}
+          <div className="flex items-start gap-3 rounded-lg border border-border p-3">
+            <Checkbox
+              id="share-rent-score"
+              checked={shareRentScore}
+              onCheckedChange={(checked) => setShareRentScore(checked === true)}
+              className="mt-0.5"
+            />
+            <Label htmlFor="share-rent-score" className="cursor-pointer text-sm leading-5">
+              I consent to share my Rent Score, band, history length and reasons with this landlord.
+              Individual payment records will not be shared.
+            </Label>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            You can revoke access later from Your Rent Score. An application without consent does
+            not let the landlord view your score.
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-11"
+              onClick={() => confirmViewingRequest(false)}
+            >
+              Request without sharing
+            </Button>
+            <Button
+              type="button"
+              className="min-h-11"
+              disabled={!shareRentScore}
+              onClick={() => confirmViewingRequest(true)}
+            >
+              Share and request
+            </Button>
+          </div>
         </DialogContent>
       </Dialog>
     </div>

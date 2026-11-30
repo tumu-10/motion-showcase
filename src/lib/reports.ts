@@ -114,7 +114,10 @@ export function buildReportModel(sources: ReportSources, filters: ReportFilters)
   const unitIds = new Set(units.map((unit) => unit.id));
   const inRange = (date: string) => date >= filters.fromDate && date <= filters.toDate;
   const payments = sources.ledger.filter(
-    (entry) => unitIds.has(entry.unitId) && inRange(entry.receivedAt),
+    (entry) =>
+      entry.entryType !== "opening-balance" &&
+      unitIds.has(entry.unitId) &&
+      inRange(entry.receivedAt),
   );
   const period = filters.toDate.slice(0, 7);
   const occupied = units.filter((unit) => unit.tenant);
